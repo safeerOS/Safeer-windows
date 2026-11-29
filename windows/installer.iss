@@ -84,11 +84,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#AppSourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-#ifndef Predvajalnik
-; Scit brez UAC ob prvem vklopu (lastnik 29. 11. 2026): namestitev kot skrbnik pripravi nalogo SafeerScitDns.
+; Scit brez UAC ob prvem vklopu (lastnik 29. 11. 2026): namestitev kot skrbnik pripravi nalogo SafeerScitDns (isti
+; paket za Browser in Player; skripti zazene samo namestitev Browserja/Safeer OS spodaj v [Run] in [UninstallRun]).
 Source: "scit-dns-namesti.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "scit-dns-odstrani.ps1"; DestDir: "{app}"; Flags: ignoreversion
-#endif
 
 [Icons]
 #ifdef Predvajalnik

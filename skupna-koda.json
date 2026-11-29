@@ -1,6 +1,6 @@
 {
   "vir": "safeerOS/Safeer-linux",
-  "ref": "97c489a5458a32d80391e543bf11a8842ee4d32e",
+  "ref": "bac632ffb313054ae55a39588c9438dd3e1a7251",
   "skupne": [
     "core/adblock.py",
     "core/bank_guard.py",
@@ -21,6 +21,7 @@
     "core/https_prenos.py",
     "core/i18n.py",
     "core/ikone_strani.py",
+    "core/imdb_po_naslovu.py",
     "core/iskalni_kljuc.py",
     "core/izvirni_jezik.py",
     "core/kakovost_oznake.py",
@@ -121,6 +122,7 @@
     "core/twitch.py",
     "core/twitch_hls.py",
     "core/uporabniske_skripte.py",
+    "core/uradni_posnetek.py",
     "core/usenet_bralnik.py",
     "core/usenet_filter.py",
     "core/usenet_nntp.py",

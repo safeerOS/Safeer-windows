@@ -107,7 +107,9 @@ def test_browser_ostane_nespremenjen():
     assert s["ChangesAssociations"] == "yes"
     assert len(r["Icons"]) == 7 and not any("--predvajalnik" in i for i in r["Icons"][:4])
     assert any("StartMenuInternet" in v for v in r["Registry"])
-    assert r["Run"] == [r'Filename: "{app}\SafeerBrowser.exe"; Description: "{cm:LaunchProgram,Safeer Browser}"; Flags: nowait postinstall skipifsilent']
+    # Prvi korak: Scit brez UAC (naloga SafeerScitDns, samo pri namestitvi kot skrbnik), nato zagon brskalnika.
+    assert len(r["Run"]) == 2 and "scit-dns-namesti.ps1" in r["Run"][0] and "Check: IsAdminInstallMode" in r["Run"][0]
+    assert r["Run"][1] == r'Filename: "{app}\SafeerBrowser.exe"; Description: "{cm:LaunchProgram,Safeer Browser}"; Flags: nowait postinstall skipifsilent'
 
 
 def test_main_preusmeri_predvajalnik():

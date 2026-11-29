@@ -301,11 +301,15 @@ def je_zasciten(ime: str) -> bool:
     return any(ime == d or ime.endswith("." + d) for d in ZASCITENI)
 
 
+#: Windows: podprocesi brez konzolnega okna (lastnik 27. 10. 2026: okno se je za trenutek odprlo); na Linuxu 0.
+_BREZ_OKNA = 0x08000000 if sys.platform == "win32" else 0
+
+
 def _zazeni(ukaz: List[str], cas: float = 8.0) -> Tuple[int, str]:
     if not ukaz or shutil.which(ukaz[0]) is None:
         return 127, ""
     try:
-        r = subprocess.run(ukaz, capture_output=True, text=True, timeout=cas)
+        r = subprocess.run(ukaz, capture_output=True, text=True, timeout=cas, creationflags=_BREZ_OKNA)
         return r.returncode, r.stdout
     except Exception:
         return 1, ""
@@ -316,7 +320,7 @@ def _zazeni_z_vhodom(ukaz: List[str], vhod: str, cas: float = 8.0) -> Tuple[int,
     if not ukaz or shutil.which(ukaz[0]) is None:
         return 127, ""
     try:
-        r = subprocess.run(ukaz, input=vhod, capture_output=True, text=True, timeout=cas)
+        r = subprocess.run(ukaz, input=vhod, capture_output=True, text=True, timeout=cas, creationflags=_BREZ_OKNA)
         return r.returncode, r.stdout
     except Exception:
         return 1, ""
