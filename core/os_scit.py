@@ -1,62 +1,84 @@
-"""Scit za Safeer OS na Windows: filtriranje DNS za ves racunalnik - ISTA pravila kot na Linuxu in Androidu.
+"""Scit za Safeer OS na Linuxu: filtriranje DNS za ves racunalnik (kot Scit na televizorju in tablici).
 
-Lastnik 4. 11. 2026: »ni optimalno delati vec Scitov za razlicne OS«. Odlocanje (kaj Scit ustavi, izjeme uporabnika,
-krajevna imena, zasciteni gostitelji, kanarcek, streznik naprej, SERVFAIL brez krajevnega DNS, roki) je DOBESEDNO
-prepisano iz Safeer-linux core/os_scit.py - deli med oznakama »SKUPNO Z LINUXOM«. Preverja ga
-tests/skupni-primeri/scit-pravila.json (bajt za bajt ista datoteka kot v Safeer-linux in Android-tv) v
-windows/tests/test_scit_skupni_primeri_win.py. Pravila telemetrije storitev so v core/scit_pravila.py (skupna datoteka).
+Safeer OS tece majhen razresevalnik DNS na 127.0.0.1 (vrata nad 1024, brez pravic). Vsako ime, ki ga
+racunalnik hoce razresiti, najprej preveri v naboru blokiranih domen - isti seznami kot pri Scitu na
+televizorju (hagezi PRO in TIF, Fake, URLhaus, Phishing Army, SI-CERT) in Safeerjev podpisani seznam
+groznj - in ga, ce je na seznamu, zavrne (NXDOMAIN); vse drugo posreduje strezniku naprej. Privzeto je to DNS, ki
+ga je dal usmerjevalnik (NetworkManager) - brez tujega razresevalnika (lastnik 4. 11. 2026, en Scit za vse naprave;
+prej Cloudflare DoH). Uporabnik ob prvem vklopu izbere sam in izbiro kadarkoli spremeni: DNS usmerjevalnika ali
+sifriran DoH (Cloudflare, Quad9, Google, AdGuard, OpenDNS, svoj). Brez krajevnega DNS je odgovor SERVFAIL.
 
-Razlicno od Linuxa je samo prestrezanje DNS (systemd-resolved na Windows ni):
-  - razresevalnik poslusa na 127.0.0.1:53 in [::1]:53 - DNS odjemalec Windows drugih vrat ne pozna (5354-5357 na
-    Windows ne delujejo). Ce so vrata 53 zasedena, Scit ne filtrira in to pove (napaka »vrata«), nikoli tiho;
-  - vmesnik dobi SAMO Scit (127.0.0.1, ::1). DNS usmerjevalnika NI drugi streznik vmesnika: Windows bi ga vprasal,
-    kadar Scit ne odgovori dovolj hitro ali po svoje - mimo Scita (porocilo 4. 11. 2026). Kam Scit poslje dovoljena
-    imena: privzeto krajevni DNS (kar je imel vmesnik pred Scitom, DHCP), uporabnik izbere sam (DoH ali svoj streznik);
-    brez krajevnega DNS SERVFAIL takoj, nikoli tuj rezervni razresevalnik (prej 1.1.1.1, 9.9.9.9, 8.8.8.8);
-  - straza v procesu vsakih PREGLED_S preveri, da Scit odgovarja (kanarcek); ce ne in ga ne more znova zagnati, vrne
-    vmesnikom krajevni DNS. Ce proces Safeer OS pade, vrne DNS straza ob padcu (skrit PowerShell, ki caka na konec
-    procesa) - racunalnik ne ostane brez DNS.
-Ukazi PowerShell gredo kot -EncodedCommand z absolutno potjo iz System32; imena vmesnikov kot niz z ubeznico (ps_niz).
+Da racunalnik ta razresevalnik uporablja, Safeer OS systemd-resolved za povezano omrezje pove:
+»DNS je 127.0.0.1:<vrata>« (resolvectl). To je sistemska nastavitev in polkit zanjo zahteva geslo.
+V paketu .deb to naredi root pomocnik /usr/lib/safeer-os/scit-dns (packaging/scit-dns) s fiksnimi dejanji (usmeri na
+Scit, vrni streznike NetworkManagerja); ob prvem vklopu enkrat z geslom (pkexec) namesti pravilo polkit, ki skrbniku
+dovoli brez gesla samo tega pomocnika - kot namestitev programa: geslo enkrat, potem dela samo. V Flatpaku in
+AppImage isti pomocnik ob prvem vklopu (geslo enkrat) gre na gostitelja v /usr/local/lib/safeer-os (POMOCNIK_GOSTITELJA);
+sirokega pravila za resolve1 ne namescamo vec (pregled 4. 11. 2026).
+Ob izklopu vmesnik spet dobi streznike, ki jih je dolocil NetworkManager; ob zagonu Safeer OS se, ce je Scit vklopljen, uporabi znova.
+
+Spreminjamo SAMO seznam streznikov DNS vmesnika. Iskalnih domen (»lan«), privzete poti in nastavitev VPN se
+ne dotikamo. Kjer programi imen ne razresujejo prek systemd-resolved (lasten streznik DNS, npr. Pi-hole),
+Scit ne more filtrirati in se nastavitev ne dotakne (glej `razlog_nemoznosti`).
+
+Vse to je preverjeno na pravem systemd-resolved + NetworkManager: `tools/scit_lab` (dva vsebnika Docker).
+
+Nabor domen je urejeno polje 64-bitnih zgoscenk (blake2b) - pol milijona domen v nekaj MB, iskanje z
+bisekcijo; shranjen je na disku, da je ob zagonu takoj tu. Seznami se osvezujejo v ozadju (pogojni GET).
+Zunanjih vhodov ne sprejema (samo 127.0.0.1); vsak ukaz je fiksen seznam argumentov.
 """
 
 from __future__ import annotations
 
-import base64
 import bisect
 import hashlib
-import http.client
 import ipaddress
 import json
+import operator
 import os
 import re
+import shutil
 import socket
-import ssl
+import stat as _stat
 import struct
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 import weakref
 from array import array
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
-from core import webtor
+from core import scit_gostitelji
+
+from core import root_ukaz, webtor
 from core.signed_feed import _atomic_write, isti_gostitelj
 
-NASLOV = "127.0.0.1"
-NASLOV6 = "::1"
-#: Windows: DNS odjemalec vprasa samo vrata 53 (streznika z drugimi vrati ni mogoce nastaviti).
-VRATA = (53,)
-#: Najvec, kar vmesnikov Scit nastavi (straza ob padcu jih nosi v ukazni vrstici).
-NAJVEC_VMESNIKOV = 16
-#: Straza preveri Scit in vmesnike vsakih toliko sekund (prej enako, 20 s).
-PREGLED_S = 20.0
 
-# >>> SKUPNO Z LINUXOM (Safeer-linux 746f975 core/os_scit.py: konstante) - ne spreminjaj samo tu
+def _windows():
+    """Platformni sloj za Windows (PowerShell, Task Scheduler); na Linuxu se ne nalozi."""
+    from core import os_scit_windows
+    return os_scit_windows
+
+NASLOV = "127.0.0.1"
+#: Windows: sistemski DNS ne pozna vrat, zato razresevalnik poslusa na 127.0.0.1:53 (core/os_scit_windows.py).
+VRATA = (53,) if sys.platform == "win32" else (5354, 5355, 5356, 5357)
+PRAVILO_POT = "/etc/polkit-1/rules.d/49-safeer-os-scit.rules"
+#: STARO siroko pravilo (do 4. 11. 2026): ne namesca se vec in ne velja kot dovoljenje; pomocnik (scit-dns dovoli) ga
+#: na gostitelju odstrani. Ostane samo za prepoznavo v preizkusih.
+PRAVILO = """// Safeer OS - Scit (filtriranje DNS): skrbnik sme systemd-resolved nastaviti streznik DNS brez gesla.
+polkit.addRule(function (action, subject) {
+    if ((action.id == "org.freedesktop.resolve1.set-dns-servers" ||
+         action.id == "org.freedesktop.resolve1.set-domains" ||
+         action.id == "org.freedesktop.resolve1.revert") &&
+        subject.local && subject.active && subject.isInGroup("sudo")) {
+        return polkit.Result.YES;
+    }
+});
+"""
 CAS_UPSTREAM = 2.5
 #: Toliko najvec caka nas odgovor na sifriran streznik naprej (DoH), preden isto ime vprasamo usmerjevalnik. systemd-resolved
 #: na nas caka ~750 ms (DNS_TIMEOUT_MIN_USEC), nato vprasa naslednji streznik - usmerjevalnik, MIMO Scita - in pri njem
@@ -64,6 +86,10 @@ CAS_UPSTREAM = 2.5
 #: interneta): DoH je cakal 2,5 s, resolved je presel na usmerjevalnik in »Blokiraj spet« ni veljal. Odgovor zato
 #: vedno v ROK_NAPREJ + cas usmerjevalnika (LAN); DoH tece naprej v ozadju in odloci, ali gremo za nekaj casa mimo njega.
 ROK_NAPREJ = 0.4
+#: Skupni rok za streznike usmerjevalnika prek UDP (S8, pregled 5. 11. 2026): vprasamo jih vse hkrati, prvi odgovor
+#: zmaga; ce v roku ne odgovori nobeden, SERVFAIL. Prej zaporedno do CAS_UPSTREAM (2,5 s) na streznik in na koncu molk -
+#: systemd-resolved je po ~750 ms presel mimo Scita. Isti rok kot DoH (ROK_NAPREJ): odgovor je vedno pod ~0,8 s.
+ROK_USMERJEVALNIK = ROK_NAPREJ
 #: Varovalo niti: toliko poizvedb sme hkrati cakati na DoH. DoH, ki visi, zazna _naprej_visi po STAROSTI najstarejse
 #: cakajoce poizvedbe; stevilo samo ne pomeni nic - ena stran (5 imen x A in AAAA) jih hkrati vprasa 10 in vec.
 #: Prej (meja 8, 19. 10. 2026) je navadno nalaganje strani za 30 s preklopilo DNS na nesifrirano (neodvisni pregled).
@@ -78,10 +104,85 @@ VIRI: Tuple[Tuple[str, str, str], ...] = (
     ("hagezi-pro", "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/pro-onlydomains.txt", "oglasi"),
     ("hagezi-tif", "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/tif.mini-onlydomains.txt", "groznje"),
     ("hagezi-fake", "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/fake-onlydomains.txt", "prevare"),
-    ("urlhaus", "https://urlhaus.abuse.ch/downloads/hostfile/", "malware"),
+    # Lastnik 9. 11. 2026: Scit enako dober ali boljsi kot Pi-hole - privzeti seznam Pi-hole (StevenBlack Unified). Meritev
+    # 9. 11.: nabor brez njega je ustavil 79,4 % njegovih domen (~8.500 zivih ne). Enako na TV (ThreatFeedsUpdater).
+    ("stevenblack", "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts", "oglasi"),
+    # Lastnik 9. 11. 2026: »upostevaj vse, kar AdGuard blokira« - AdGuard DNS filter (javen, GPL-3.0); meritev 9. 11.: nas
+    # nabor ga je ustavil 43,1 %. Izjeme @@ glej razcleni_seznam. Enako na TV (ThreatFeedsUpdater).
+    ("adguard-dns", "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt", "oglasi"),
+    # abuse.ch od 21. 10. 2026 brez kljuca vrne 410 (lastnik 9. 11. 2026): uporabnik vpise SVOJ brezplacni kljuc (Scit >
+    # Seznami s kljucem); brez njega se seznam ne prenasa in ostane zadnja kopija. Enako TV (AbuseChKljuc).
+    ("urlhaus", "https://urlhaus-api.abuse.ch/v2/files/exports/{KLJUC}/hostfile.txt", "malware"),
     ("phishing-army", "https://phishing.army/download/phishing_army_blocklist_extended.txt", "phishing"),
     ("si-cert", "https://www.cert.si/misp/rpz/last.txt", "phishing"),
 )
+#: Seznami naslovov IPv4 botnet C2 (Feodo Tracker, CC0) za blokado po IP odgovora (lastnik 26. 11. 2026, po zgledu
+#: blocky; enako na TV: ScitIpSeznam.kt). Ne gredo v nabor domen. »aggressive« ima tudi starejse naslove (ok. 7600).
+VIRI_IP = (("feodo", "https://feodotracker.abuse.ch/downloads/ipblocklist.txt"),
+           ("feodo-aggressive", "https://feodotracker.abuse.ch/downloads/ipblocklist_aggressive.txt"))
+NAJVEC_BAJTOV_IP = 1 << 20
+_IPV4 = re.compile(r"^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$")
+
+
+def razcleni_ip_seznam(besedilo: str) -> frozenset:
+    """Javni naslovi IPv4 (en v vrstici, # komentar). Neveljavni in ne-javni (zasebni, krajevni, rezervirani) se zavrzejo:
+    zastrupljen vnos 127.0.0.1 ali 192.168.x.x ne sme ustaviti krajevnih imen (enako TV ScitIpSeznam.razclani)."""
+    izhod = set()
+    for vrstica in besedilo.splitlines():
+        v = vrstica.split("#", 1)[0].strip()
+        if v and _IPV4.match(v) and ipaddress.IPv4Address(v).is_global:
+            izhod.add(v)
+    return frozenset(izhod)
+
+
+#: AAAA, ki vodi na naslov IPv4: ::ffff:a.b.c.d (Linux z njim poveze na IPv4) in NAT64 64:ff9b::a.b.c.d (RFC 6052).
+#: Vrsta 44 (26. 11. 2026): ime C2 z AAAA ::ffff:<naslov Feodo> je slo mimo blokade po IP (repro_f1_aaaa.py).
+_V4_V_AAAA = (b"\0" * 10 + b"\xff\xff", b"\x00\x64\xff\x9b" + b"\0" * 8)
+
+
+def _za_imenom(d: bytes, i: int) -> Optional[int]:
+    """Odmik takoj za imenom na mestu i (oznake do 0 ali do kazalca); None za pokvarjeno ime."""
+    while i < len(d):
+        n = d[i]
+        if n == 0:
+            return i + 1
+        if n & 0xC0 == 0xC0:
+            return i + 2 if i + 1 < len(d) else None
+        if n & 0xC0:
+            return None
+        i += 1 + n
+    return None
+
+
+def naslovi4(d: bytes) -> List[str]:
+    """Naslovi IPv4 iz zapisov A (razred IN, 4 bajti) in iz AAAA z vgrajenim IPv4 (_V4_V_AAAA) v odgovoru DNS, VSI zapisi
+    odgovorov; pokvarjen odgovor vrne, kar je do napake prebral (enako kot cname_cilji; TV DnsPaket.naslovi4).
+    Vrsta 44: prej najvec 64 - naslov C2 za 64 polnili je sel skozi (repro_f6_64zapisov.py). Vsak zapis premakne odmik
+    za vsaj 11 bajtov, zato je zanka omejena z dolzino sporocila (64 KB prek TCP: ~6000 zapisov)."""
+    if len(d) < 12:
+        return []
+    qd, an = struct.unpack("!HH", d[4:8])
+    i = 12
+    for _ in range(min(qd, 4)):
+        r = _ime_odgovora(d, i)
+        if r is None:
+            return []
+        i = r[1] + 4
+    izhod: List[str] = []
+    for _ in range(an):
+        k = _za_imenom(d, i)       # ime lastnika ni pomembno: preskok brez sledenja kazalcem (delo ~ dolzina sporocila)
+        if k is None or k + 10 > len(d):
+            return izhod
+        vrsta, razred, rdl = struct.unpack("!HH", d[k:k + 4]) + (struct.unpack("!H", d[k + 8:k + 10])[0],)
+        if k + 10 + rdl > len(d):
+            return izhod
+        if razred == 1 and (vrsta == 1 and rdl == 4 or vrsta == 28 and rdl == 16 and d[k + 10:k + 22] in _V4_V_AAAA):
+            izhod.append(".".join(str(b) for b in d[k + 6 + rdl:k + 10 + rdl]))
+        i = k + 10 + rdl
+    return izhod
+
+
+VIRI_URLHAUS = dict((o, u) for o, u, _k in VIRI)["urlhaus"]
 KATEGORIJE = ("oglasi", "groznje", "prevare", "malware", "phishing", "botnet")
 #: Premor ustavi samo to kategorijo (oglasi in sledenje); vse druge so nevarne strani in ostanejo blokirane.
 KATEGORIJA_PREMORA = "oglasi"
@@ -91,8 +192,6 @@ NAJMANJ_DOMEN = 1000
 PRVA_OSVEZITEV = 5.0
 OSVEZITEV = 6 * 3600.0
 PONOVNI_POSKUS = 30 * 60.0
-# <<< SKUPNO Z LINUXOM (konstante)
-# >>> SKUPNO Z LINUXOM (Safeer-linux 746f975 core/os_scit.py: pravila) - ne spreminjaj samo tu
 #: Krajevna imena (RFC 6761, 6762, 8375; .internal): Scit jih nikoli ne ustavi, niti seznam grozenj - v javnem DNS jih
 #: ni. Isto pravilo na Androidu (ScitOdlocitev.kt), skupni primeri tests/skupni-primeri/scit-pravila.json.
 KRAJEVNA = ("localhost",)
@@ -171,11 +270,14 @@ def cista_domena(besedilo) -> str:
 
 def _je_telemetrija(ime: str) -> bool:
     """Gostitelj, ki ga storitev uporablja samo za telemetrijo ali oglase (core/scit_pravila.py, »telemetrija«: npr.
-    dit.whatsapp.net, spade.twitch.tv) - Scit ga zavrne za ves racunalnik, tudi za namizne programe. Sledilcev tretjih
-    (»sledilci«) DNS ne blokira: tu ni mogoce locit tretje strani od obiska njihove strani (to naredi filter WebKit)."""
+    dit.whatsapp.net, spade.twitch.tv) ali cist oglasni/merilni streznik brez uporabniske strani (»oglasni_strezniki«:
+    doubleclick.net ..., lastnik 5. 11. 2026) - Scit ga zavrne za ves racunalnik, tudi za namizne programe. Ostalih
+    sledilcev tretjih (»sledilci«: analytics.google.com, hotjar.com) DNS ne blokira: tu ni mogoce locit tretje strani od
+    obiska njihove strani (to naredi filter WebKit)."""
     try:
         from core import scit_pravila
-        return any(ime == t or ime.endswith("." + t) for t in scit_pravila.trenutna().telemetrija)
+        p = scit_pravila.trenutna()
+        return any(ime == t or ime.endswith("." + t) for t in p.telemetrija + p.oglasni_strezniki)
     except Exception:  # noqa: BLE001
         return False
 
@@ -190,36 +292,44 @@ def je_posodobitev(ime: str) -> bool:
 ZASCITENI = POSODOBITVE + PREVERJANJE + ("safeer.si",)
 
 
+def _sme_oglas(domena: str) -> bool:
+    """Vnos seznama oglasov sme veljati za skupni gostitelj, ne pa za koren ali celotno domeno (google.com, web.app)."""
+    return not scit_gostitelji.je_celotna_domena(domena) and scit_gostitelji.vrsta(domena) != scit_gostitelji.KOREN
+
+
 def je_zasciten(ime: str) -> bool:
     return any(ime == d or ime.endswith("." + d) for d in ZASCITENI)
-# <<< SKUPNO Z LINUXOM (pravila)
 
 
-# ---------------------------------------------------------------------- Windows: pomocno
-#: Windows: podprocesi brez konzolnega okna (lastnik 27. 10. 2026: Straza Scita je vsakih 20 s za trenutek odprla okno
-#: PowerShella, ker je SafeerOS.exe zgrajen brez konzole); drugod 0.
-_BREZ_OKNA = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+def _zazeni(ukaz: List[str], cas: float = 8.0) -> Tuple[int, str]:
+    if not ukaz or shutil.which(ukaz[0]) is None:
+        return 127, ""
+    try:
+        r = subprocess.run(ukaz, capture_output=True, text=True, timeout=cas)
+        return r.returncode, r.stdout
+    except Exception:
+        return 1, ""
 
 
-def _sistemski(*deli: str) -> str:
-    """Absolutna pot programa v System32. CreateProcess ime brez poti isce tudi v mapi programa in trenutni mapi -
-    podtaknjen powershell.exe bi tekel s pravicami Safeer OS (za DNS je to skrbnik)."""
-    koren = os.environ.get("SystemRoot") or os.environ.get("windir") or "C:\\Windows"
-    return "\\".join([koren.rstrip("\\/")] + ["System32"] + list(deli))
-
-
-POWERSHELL = ("WindowsPowerShell", "v1.0", "powershell.exe")
-NETSH = ("netsh.exe",)
+def _zazeni_z_vhodom(ukaz: List[str], vhod: str, cas: float = 8.0) -> Tuple[int, str]:
+    """Kot _zazeni, z besedilom na standardnem vhodu (npr. vsebina, ki jo root zapise brez vmesne datoteke)."""
+    if not ukaz or shutil.which(ukaz[0]) is None:
+        return 127, ""
+    try:
+        r = subprocess.run(ukaz, input=vhod, capture_output=True, text=True, timeout=cas)
+        return r.returncode, r.stdout
+    except Exception:
+        return 1, ""
 
 
 def podatkovna_mapa() -> str:
-    if sys.platform == "win32":
-        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or os.path.expanduser("~")
-        return os.path.join(base, "SafeerOS", "scit")
-    return os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "safeer-mint", "scit")
+    try:
+        from core.threat_intel import default_data_dir
+        return os.path.join(str(default_data_dir("safeer-mint")), "scit")
+    except Exception:
+        return os.path.join((os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")), "safeer-mint", "scit")
 
 
-# >>> SKUPNO Z LINUXOM (Safeer-linux 746f975 core/os_scit.py: dns) - ne spreminjaj samo tu
 # ---------------------------------------------------------------------- DNS
 def ime_poizvedbe(paket: bytes) -> str:
     """Ime iz vprasanja DNS (malo, brez pike na koncu); '' ce paket ni vprasanje."""
@@ -238,6 +348,71 @@ def ime_poizvedbe(paket: bytes) -> str:
         return ".".join(deli).lower().rstrip(".")
     except Exception:
         return ""
+
+
+def _ime_odgovora(d: bytes, i: int) -> Optional[Tuple[str, int]]:
+    """Ime v odsekih odgovorov s stiskanjem (RFC 1035 4.1.4): kazalec samo nazaj, najvec 16 skokov, najvec 255 znakov.
+    Vrne (ime, odmik za imenom na mestu) ali None za pokvarjeno sporocilo (isto kot TV DnsPaket.preberiImeOdgovora)."""
+    deli: List[str] = []
+    dolzina = 0
+    konec = -1
+    skokov = 0
+    while True:
+        if i < 0 or i >= len(d):
+            return None
+        n = d[i]
+        if n == 0:
+            if konec < 0:
+                konec = i + 1
+            break
+        if n & 0xC0 == 0xC0:
+            if i + 1 >= len(d):
+                return None
+            cilj = ((n & 0x3F) << 8) | d[i + 1]
+            if konec < 0:
+                konec = i + 2
+            skokov += 1
+            if cilj >= i or skokov > 16:
+                return None
+            i = cilj
+            continue
+        if n & 0xC0 or i + 1 + n > len(d) or dolzina + n + 1 > 255:
+            return None
+        deli.append(d[i + 1:i + 1 + n].decode("latin-1"))
+        dolzina += n + 1
+        i += 1 + n
+    return ".".join(deli).lower(), konec
+
+
+def cname_cilji(d: bytes) -> List[str]:
+    """Cilji zapisov CNAME v odgovoru DNS (najvec 64 ciljev). Lastnik 9. 11. 2026: Scit kot Pi-hole preveri verigo
+    CNAME - sledilec, skrit pod poddomeno strani (stat.stran.si CNAME sledilec.net), se ustavi, ce je cilj na seznamu.
+    Vrsta 44: pregledajo se vsi zapisi (prej prvih 64 - CNAME za 64 polnili je sel skozi); ime lastnika se samo preskoci
+    (_za_imenom), meja 64 velja za cilje, ki jih klicatelj preveri na seznamu."""
+    if len(d) < 12:
+        return []
+    qd, an = struct.unpack("!HH", d[4:8])
+    i = 12
+    # Neodvisni pregled 9. 11. 2026: pravi razresevalniki posljejo eno vprasanje; QDCOUNT 0xFFFF s kazalci je stal ~0,45 s.
+    for _ in range(min(qd, 4)):
+        r = _ime_odgovora(d, i)
+        if r is None:
+            return []
+        i = r[1] + 4
+    izhod: List[str] = []
+    for _ in range(an):
+        k = _za_imenom(d, i)
+        if k is None or k + 10 > len(d) or len(izhod) >= 64:
+            return izhod
+        vrsta, rdl = struct.unpack("!H", d[k:k + 2])[0], struct.unpack("!H", d[k + 8:k + 10])[0]
+        if k + 10 + rdl > len(d):
+            return izhod
+        if vrsta == 5:
+            c = _ime_odgovora(d, k + 10)
+            if c is not None:
+                izhod.append(c[0])
+        i = k + 10 + rdl
+    return izhod
 
 
 def _odgovor_z(paket: bytes, zastavice: int) -> bytes:
@@ -270,27 +445,96 @@ def prirezan(paket: bytes) -> bytes:
         konec += 1 + paket[konec]
     konec += 5
     return paket[:2] + struct.pack("!HHHHH", 0x8380, 1, 0, 0, 0) + paket[12:konec]
-# <<< SKUPNO Z LINUXOM (dns)
+
+
+def _vrednosti_nmcli(izpis: str) -> List[str]:
+    """Vrednosti iz `nmcli -g`: vec vrednosti istega polja loci » | «, dvopicja naslovov IPv6 so ubezana (\\:)."""
+    return [v.strip().replace("\\:", ":") for v in izpis.replace("|", "\n").splitlines() if v.strip()]
+
+
+def upstream_strezniki(vmesnik: str) -> List[str]:
+    """Strezniki DNS, ki jih je za ta vmesnik dolocil NetworkManager (DHCP, oglas usmerjevalnika ali rocna
+    nastavitev), IPv4 in IPv6 - ne glede na to, kaj je trenutno nastavljeno v systemd-resolved."""
+    if sys.platform == "win32":
+        return _windows().upstream_strezniki(vmesnik)
+    koda, izpis = _zazeni(["nmcli", "-g", "IP4.DNS,IP6.DNS", "device", "show", vmesnik])
+    strezniki: List[str] = []
+    for v in _vrednosti_nmcli(izpis) if koda == 0 else []:
+        try:
+            naslov = ipaddress.ip_address(v)
+        except ValueError:
+            continue
+        if not naslov.is_loopback and not naslov.is_unspecified and v not in strezniki:
+            strezniki.append(v)
+    if not strezniki and koda == 0:
+        # NetworkManager ima za povezavo samo 127.0.0.1 (stara nastavitev »ipv4.dns 127.0.0.1« z ignore-auto-dns): brez
+        # tega bi Scit po ponovnem zagonu odgovarjal samo SERVFAIL (17. 11. 2026: ves racunalnik brez DNS). DNS, ki ga je
+        # usmerjevalnik res ponudil prek DHCP, je isti »DNS usmerjevalnika«, ki ga Scit sicer privzeto uporablja.
+        strezniki = _dhcp_strezniki(vmesnik)
+    return strezniki
+
+
+def _dhcp_strezniki(vmesnik: str) -> List[str]:
+    """Strezniki DNS iz ponudbe DHCP (DHCP4.OPTION domain_name_servers), brez povratne zanke in dvojnikov."""
+    koda, izpis = _zazeni(["nmcli", "-g", "DHCP4.OPTION", "device", "show", vmesnik])
+    rezultat: List[str] = []
+    if koda != 0:
+        return rezultat
+    for vrstica in izpis.replace("|", "\n").splitlines():
+        ime, _, vrednost = vrstica.partition("=")
+        if ime.strip() != "domain_name_servers":
+            continue
+        for v in vrednost.split():
+            try:
+                naslov = ipaddress.ip_address(v)
+            except ValueError:
+                continue
+            if naslov.version == 4 and not naslov.is_loopback and not naslov.is_unspecified and v not in rezultat:
+                rezultat.append(v)
+    return rezultat
 
 
 def za_vticnico(streznik: str, vmesnik: str) -> str:
-    """Naslov za nase posredovanje: povezavno-lokalni IPv6 (fe80::) potrebuje se vmesnik (na Windows njegov indeks)."""
+    """Naslov za nase posredovanje: povezavno-lokalni IPv6 (fe80::) potrebuje se ime vmesnika."""
+    if sys.platform == "win32":
+        return streznik
     try:
-        if ":" in streznik and "%" not in streznik and ipaddress.ip_address(streznik).is_link_local:
+        if ":" in streznik and ipaddress.ip_address(streznik).is_link_local:
             return streznik + "%" + vmesnik
     except ValueError:
         pass
     return streznik
 
 
-# >>> SKUPNO Z LINUXOM (Safeer-linux 746f975 core/os_scit.py: razresevalnik) - ne spreminjaj samo tu
+def nm_domene(vmesnik: str) -> List[str]:
+    """Iskalne domene, ki jih je za vmesnik dolocil NetworkManager (iz DHCP ali nastavitev povezave)."""
+    if sys.platform == "win32":
+        return []
+    koda, izpis = _zazeni(["nmcli", "-g", "IP4.DOMAIN,IP6.DOMAIN,IP4.SEARCHES,IP6.SEARCHES", "device", "show", vmesnik])
+    if koda != 0:     # starejsi NetworkManager polja SEARCHES ne pozna
+        koda, izpis = _zazeni(["nmcli", "-g", "IP4.DOMAIN,IP6.DOMAIN", "device", "show", vmesnik])
+    domene: List[str] = []
+    for v in _vrednosti_nmcli(izpis) if koda == 0 else []:
+        # Brez vezaja na zacetku (po morebitni »~«): sicer bi »--help« iz DHCP prisel v argv resolvectl kot moznost (N8).
+        if re.fullmatch(r"~?[A-Za-z0-9._][A-Za-z0-9._-]{0,252}", v) and v not in domene:
+            domene.append(v)
+    return domene
+
+
+#: Kanarcek Firefoxa: odgovor NXDOMAIN pomeni »omrezje filtrira DNS, ne vklapljaj DoH sam«.
 class Razresevalnik:
     """Razresevalnik DNS (UDP in TCP) na 127.0.0.1: blokirana imena zavrne, ostala posreduje."""
 
     def __init__(self, blokiraj: Callable[[str], Optional[str]], upstream: Callable[[], List[str]],
                  naprej: Optional[Callable[[bytes], Optional[bytes]]] = None,
-                 zagonsko: Optional[Callable[[str], bool]] = None) -> None:
+                 zagonsko: Optional[Callable[[str], bool]] = None,
+                 izjema: Optional[Callable[[str], bool]] = None,
+                 ip_groznje: Optional[Callable[[str], bool]] = None) -> None:
         self.blokiraj = blokiraj
+        #: Ali je naslov IPv4 na seznamu groznj z naslovi (Feodo): odgovor z njim se zavrne (blokada po IP odgovora).
+        self.ip_groznje = ip_groznje
+        #: Uporabnikova izjema na vprasanem imenu velja tudi za njegovo verigo CNAME (kot Pi-hole).
+        self.izjema = izjema
         self.upstream = upstream
         #: Sifriran streznik naprej (DoH); None ali odpoved (cas, SERVFAIL) = strezniki usmerjevalnika (upstream).
         self.naprej = naprej
@@ -322,6 +566,9 @@ class Razresevalnik:
     #: (neodvisni pregled 1.0.129: oglasi mimo, kanarcek brez odgovora, varuh bi Scit zamenjeval do obupa).
     NAJVEC_TCP = 32
     ROK_GLAVE_TCP_S = 2.0
+    #: Rok za telo poizvedbe TCP (najvec 65535 bajtov, krajevni odjemalec ga poslje naenkrat). Prej 10 s: odjemalec,
+    #: ki poslje samo dolzino, je drzal mesto ~12 s in 32 takih je utisalo TCP Scita (CodeRabbit, 5. 11. 2026).
+    ROK_TELESA_TCP_S = 2.0
 
     def _zacni(self, u: socket.socket, t: socket.socket, vrata: int) -> int:
         self._udp, self._tcp, self.vrata, self._tece = u, t, vrata, True
@@ -406,7 +653,57 @@ class Razresevalnik:
                 return odgovor_zavrnjeno(paket)
             if self.naprej is not None and self.zagonsko is not None and self.zagonsko(ime):
                 return self._vprasaj_usmerjevalnik(paket, tcp)
-        return self._posreduj(paket, tcp)
+        odgovor = self._posreduj(paket, tcp)
+        if odgovor and ime and (self._cname_ustavi(ime, odgovor) or self._ip_ustavi(ime, odgovor)):
+            return odgovor_zavrnjeno(paket)
+        return odgovor
+
+    def _ip_ustavi(self, ime: str, odgovor: bytes) -> bool:
+        """Odgovor vsebuje naslov IPv4 botnet C2 (Feodo): ime menja naslove, naslov pa je na seznamu. Ne ustavi imena z
+        uporabnikovo izjemo, krajevnega, zascitenega in korena skupnega gostitelja (isto kot TV ScitOdlocitev.ipUstavi);
+        zabelezi se ime, da ga uporabnik lahko spusti."""
+        if self.ip_groznje is None:
+            return False
+        try:
+            d = ime.lower().rstrip(".")
+            if (not d or (self.izjema is not None and self.izjema(d)) or je_krajevno(d) or je_zasciten(d)
+                    or scit_gostitelji.vrsta(d) == scit_gostitelji.KOREN):
+                return False
+            if not any(self.ip_groznje(a) for a in naslovi4(odgovor)):
+                return False
+        except Exception:  # noqa: BLE001 - pokvarjen odgovor gre naprej kot doslej
+            return False
+        with self._kljuc:
+            self.blokiranih += 1
+            if not self.zadnje or self.zadnje[0]["ime"] != d:
+                self.zadnje = ([{"ime": d, "kategorija": "botnet", "cas": time.time()}] + self.zadnje)[:20]
+        return True
+
+    def _cname_ustavi(self, ime: str, odgovor: bytes) -> bool:
+        """Odgovor vsebuje CNAME na ustavljeno domeno (prikrit sledilec; lastnik 9. 11. 2026, Scit kot Pi-hole).
+        Neodvisni pregled 9. 11.: cilj s seznama GROZENJ ustavi vedno (tudi ob izjemi ali zascitenem imenu) in zabelezi se
+        cilj (ta nima izjeme); oglasni cilj ustavi samo ime brez izjeme, ki ni zasciteno, krajevno ali Googlov koren -
+        zabelezi se ime, da ga uporabnik lahko spusti (isto kot TV ScitOdlocitev.cnameUstavi)."""
+        try:
+            cilji = cname_cilji(odgovor)
+            if not cilji:
+                return False
+            ocene = [(c, self.blokiraj(c)) for c in cilji]
+            zabelezi = next(((c, k) for c, k in ocene if k and k != KATEGORIJA_PREMORA), None)
+            if zabelezi is None:
+                oglas = next((k for _c, k in ocene if k), None)
+                d = ime.lower().rstrip(".")
+                if (not oglas or (self.izjema is not None and self.izjema(d)) or je_krajevno(d) or je_zasciten(d)
+                        or scit_gostitelji.vrsta(d) == scit_gostitelji.KOREN):
+                    return False
+                zabelezi = (d, oglas)
+        except Exception:  # noqa: BLE001 - pokvarjen odgovor gre naprej kot doslej
+            return False
+        with self._kljuc:
+            self.blokiranih += 1
+            if not self.zadnje or self.zadnje[0]["ime"] != zabelezi[0]:
+                self.zadnje = ([{"ime": zabelezi[0], "kategorija": zabelezi[1], "cas": time.time()}] + self.zadnje)[:20]
+        return True
 
     #: Koliko casa po zadnji nesifrirani poizvedbi stanje kaze, da DNS ni sifriran (straza in strani osvezujejo na
     #: nekaj sekund; ko DoH spet odgovarja, oznaka izgine sama).
@@ -493,32 +790,78 @@ class Razresevalnik:
         strezniki = list(self.upstream() or [])
         if not strezniki:
             return odgovor_napaka(paket)
+        if not tcp:
+            return self._usmerjevalnik_udp(paket, strezniki) or odgovor_napaka(paket)
+        # TCP (velik odgovor po TC): po vrsti, a v skupnem roku CAS_UPSTREAM; nato SERVFAIL, ne molk.
+        konec = time.monotonic() + CAS_UPSTREAM
         for streznik in strezniki:
+            ostane = konec - time.monotonic()
+            if ostane <= 0:
+                break
             try:
-                if tcp:
-                    with socket.create_connection((streznik, 53), timeout=CAS_UPSTREAM) as s:
-                        s.sendall(struct.pack("!H", len(paket)) + paket)
-                        glava = self._preberi(s, 2)
-                        return self._preberi(s, struct.unpack("!H", glava)[0])
-                druzina = socket.AF_INET6 if ":" in streznik else socket.AF_INET
-                cilj = socket.getaddrinfo(streznik, 53, druzina, socket.SOCK_DGRAM, 0, socket.AI_NUMERICHOST)[0][4]
-                s = socket.socket(druzina, socket.SOCK_DGRAM)
-                s.settimeout(CAS_UPSTREAM)
-                try:
-                    s.sendto(paket, cilj)
-                    odgovor, _ = s.recvfrom(4096)
-                finally:
-                    s.close()
+                with socket.create_connection((streznik, 53), timeout=ostane) as s:
+                    s.sendall(struct.pack("!H", len(paket)) + paket)
+                    # CodeRabbit 5. 11. 2026: rok vsakega branja je ostanek skupnega roka, ne nov poln rok.
+                    glava = self._preberi(s, 2, konec)
+                    odgovor = self._preberi(s, struct.unpack("!H", glava)[0], konec)
                 if odgovor[:2] == paket[:2]:
                     return odgovor
             except (OSError, struct.error):
                 continue
-        return None
+        return odgovor_napaka(paket)
 
     @staticmethod
-    def _preberi(s: socket.socket, n: int) -> bytes:
+    def _usmerjevalnik_udp(paket: bytes, strezniki: List[str]) -> Optional[bytes]:
+        """Vse streznike vprasa hkrati (brez niti: ena vticnica na streznik in select), prvi pravi odgovor zmaga.
+        Vticnica je povezana (connect): jedro sprejme samo odgovor s tega naslova in vrat, tuj paket ne pride do nas."""
+        import selectors
+        vticnice = []
+        izbira = selectors.DefaultSelector()
+        try:
+            for streznik in strezniki:
+                try:
+                    druzina = socket.AF_INET6 if ":" in streznik else socket.AF_INET
+                    cilj = socket.getaddrinfo(streznik, 53, druzina, socket.SOCK_DGRAM, 0, socket.AI_NUMERICHOST)[0][4]
+                    s = socket.socket(druzina, socket.SOCK_DGRAM)
+                    vticnice.append(s)
+                    s.setblocking(False)
+                    s.connect(cilj)
+                    s.send(paket)
+                    izbira.register(s, selectors.EVENT_READ)
+                except (OSError, IndexError, ValueError):
+                    continue
+            konec = time.monotonic() + ROK_USMERJEVALNIK
+            while izbira.get_map():
+                ostane = konec - time.monotonic()
+                if ostane <= 0:
+                    break
+                for kljuc, _ in izbira.select(ostane):
+                    try:
+                        odgovor = kljuc.fileobj.recv(4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        izbira.unregister(kljuc.fileobj)     # ICMP »vrata zaprta«: ta streznik je mrtev
+                        continue
+                    if odgovor[:2] == paket[:2]:
+                        return odgovor
+            return None
+        finally:
+            izbira.close()
+            for s in vticnice:
+                s.close()
+
+    @staticmethod
+    def _preberi(s: socket.socket, n: int, konec: Optional[float] = None) -> bytes:
+        """Natanko n bajtov; s `konec` (time.monotonic) je to skupni rok vseh branj - streznik, ki telo posilja po
+        kosih, ga ne podaljsa (vsak recv bi sicer dobil poln rok vticnice znova)."""
         b = b""
         while len(b) < n:
+            if konec is not None:
+                ostane = konec - time.monotonic()
+                if ostane <= 0:
+                    raise socket.timeout("rok potekel")
+                s.settimeout(ostane)
             d = s.recv(n - len(b))
             if not d:
                 raise OSError("prekinjeno")
@@ -590,10 +933,9 @@ class Razresevalnik:
 
             def delo(s=s):
                 try:
-                    s.settimeout(self.ROK_GLAVE_TCP_S)
-                    n = struct.unpack("!H", self._preberi(s, 2))[0]
-                    s.settimeout(10)
-                    odgovor = self._odgovori(self._preberi(s, n), True)
+                    # Glava in telo vsak v svojem skupnem roku: odjemalec po bajtih ne zadrzi niti dlje (5. 11. 2026).
+                    n = struct.unpack("!H", self._preberi(s, 2, time.monotonic() + self.ROK_GLAVE_TCP_S))[0]
+                    odgovor = self._odgovori(self._preberi(s, n, time.monotonic() + self.ROK_TELESA_TCP_S), True)
                     if odgovor:
                         s.sendall(struct.pack("!H", len(odgovor)) + odgovor)
                 except (OSError, struct.error):
@@ -614,208 +956,142 @@ class Razresevalnik:
             (semafor or self._proste).release()
             with self._kljuc:
                 self.zavrzenih += 1
-# <<< SKUPNO Z LINUXOM (razresevalnik)
-# >>> SKUPNO Z LINUXOM (Safeer-linux 746f975 core/os_scit.py: aktivni) - ne spreminjaj samo tu
-_AKTIVNA_VRATA: set = set()
-_AKTIVNI = weakref.WeakSet()
-#: (UDP, TCP) vticnici, ki ju je odprl varuh (core/scit_proces.py) - Razresevalnik.zazeni ju uporabi namesto svojih.
-_PODEDOVANE: Optional[Tuple[socket.socket, socket.socket]] = None
-#: Scit v svojem procesu (core/scit_odjemalec.py): ali je nazadnje posiljal nesifrirano - zadnje znano stanje.
-zunanje_nesifrirano: Optional[Callable[[], bool]] = None
 
 
-def uporabi_podedovane(u: socket.socket, t: socket.socket) -> None:
-    """Razresevalniki tega procesa naj poslusajo na vticnicah varuha (ostanejo odprte med ponovnimi zagoni)."""
-    global _PODEDOVANE
-    _PODEDOVANE = (u, t)
-
-
-def nesifrirano_v_procesu() -> bool:
-    """Ali je Scit (v tem procesu ali v svojem, ki ga ta proces vprasa) nazadnje moral imena poslati nesifrirano
-    (Splet to pokaze ob svojem scitu)."""
-    if any(r.vrata and r.naprej is not None and r.sifrirano_naprej() and r.nesifrirano() for r in list(_AKTIVNI)):
-        return True
-    zunanje = zunanje_nesifrirano
-    try:
-        return bool(zunanje is not None and zunanje())
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _odgovori_kanarcku(vrata: int, cas: float) -> bool:
-    """Na vratih je res Scit: ime, ki ga Scit vedno zavrne sam (KANAREK_DOH, brez poizvedbe naprej), dobi NXDOMAIN z
-    istim ID."""
-    ident = os.urandom(2)
-    vprasanje = ident + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"".join(
-        bytes([len(d)]) + d.encode() for d in KANAREK_DOH.split(".")) + b"\x00\x00\x01\x00\x01"
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
-            u.settimeout(cas)
-            u.connect((NASLOV, vrata))
-            u.send(vprasanje)
-            odgovor = u.recv(512)
-    except OSError:
-        return False
-    return odgovor[:2] == ident and len(odgovor) >= 12 and odgovor[3] & 0x0F == 3
-# <<< SKUPNO Z LINUXOM (aktivni)
-
-
-class RazresevalnikWin(Razresevalnik):
-    """Isti razresevalnik kot na Linuxu (odlocanje, posredovanje naprej, roki); drugacno je samo poslusanje:
-    127.0.0.1:53 in [::1]:53, vrata samo zase (SO_EXCLUSIVEADDRUSE). Na Windows SO_REUSEADDR dovoli DRUGEMU programu,
-    da se veze na ista vrata in prestreza poizvedbe (Microsoft: »socket hijacking«) - prej ga je Scit nastavil sam."""
-
-    def __init__(self, *argumenti, **kljucni) -> None:
-        super().__init__(*argumenti, **kljucni)
-        self._udp6: Optional[socket.socket] = None
-        self._tcp6: Optional[socket.socket] = None
-
-    def ima_ipv6(self) -> bool:
-        return self._udp6 is not None
-
-    @staticmethod
-    def vezi(druzina: int, naslov: str, vrata: int) -> Optional[Tuple[socket.socket, socket.socket]]:
-        u = t = None
-        try:
-            u = socket.socket(druzina, socket.SOCK_DGRAM)
-            t = socket.socket(druzina, socket.SOCK_STREAM)
-            izkljucno = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
-            if izkljucno is not None:
-                for s in (u, t):
-                    s.setsockopt(socket.SOL_SOCKET, izkljucno, 1)
-            u.bind((naslov, vrata))
-            t.bind((naslov, vrata))
-            t.listen(16)
-            brez_10054 = getattr(socket, "SIO_UDP_CONNRESET", None)
-            if brez_10054 is not None:
-                try:
-                    u.ioctl(brez_10054, False)      # odjemalec, ki odide pred odgovorom, ne pokvari branja
-                except (OSError, ValueError):
-                    pass
-            return u, t
-        except OSError:
-            for s in (u, t):
-                if s is not None:
-                    s.close()
-            return None
-
-    def zazeni(self) -> int:
-        if self._tece:
-            return self.vrata
-        for vrata in VRATA:
-            par = self.vezi(socket.AF_INET, NASLOV, vrata)
-            if par is None:
-                continue
-            # IPv6 ni nujen: brez njega vmesnik dobi samo 127.0.0.1, IPv6 strezniki omrezja pa se pokazejo kot »mimo«.
-            par6 = self.vezi(socket.AF_INET6, NASLOV6, vrata) if socket.has_ipv6 else None
-            self._udp, self._tcp = par
-            self._udp6, self._tcp6 = par6 if par6 else (None, None)
-            self.vrata, self._tece = vrata, True
-            _AKTIVNA_VRATA.add(vrata)
-            _AKTIVNI.add(self)
-            for u, t in ((self._udp, self._tcp), (self._udp6, self._tcp6)):
-                if u is not None:
-                    threading.Thread(target=self._zanka_udp_win, args=(u,), name="safeer-scit-udp", daemon=True).start()
-                    threading.Thread(target=self._zanka_tcp_win, args=(t,), name="safeer-scit-tcp", daemon=True).start()
-            return vrata
-        return 0
-
-    def ustavi(self) -> None:
-        for s in (self._udp6, self._tcp6):
-            try:
-                if s is not None:
-                    s.close()
-            except OSError:
-                pass
-        self._udp6 = self._tcp6 = None
-        super().ustavi()
-
-    def _odprta(self, s: socket.socket) -> bool:
-        return self._tece and s is not None and any(s is x for x in (self._udp, self._tcp, self._udp6, self._tcp6))
-
-    def _zanka_udp_win(self, u: socket.socket) -> None:
-        """Kot Razresevalnik._zanka_udp, za eno od vticnic (127.0.0.1 ali ::1)."""
-        u.settimeout(self.ZANKA_S)
-        while self._odprta(u):
-            try:
-                paket, od = u.recvfrom(4096)
-            except TimeoutError:
-                continue
-            except ConnectionResetError:
-                # Napaka 10054 (ICMP »vrata zaprta«) ni konec razresevalnika (izmerjeno 9. 10. 2026: zanka se je
-                # koncala, Scit je utihnil).
-                continue
-            except OSError:
-                break
-            if ime_poizvedbe(paket).lower().rstrip(".") == KANAREK_DOH:
-                try:
-                    u.sendto(odgovor_zavrnjeno(paket), od)
-                except OSError:
-                    pass
-                continue
-            if not self._zasedi():
-                continue
-
-            def delo(p=paket, o=od):
-                try:
-                    odgovor = self._odgovori(p, False)
-                    if odgovor and self._odprta(u):
-                        try:
-                            u.sendto(odgovor, o)
-                        except OSError:
-                            pass
-                finally:
-                    self._proste.release()
-            self._zazeni_delo(delo)
-
-    def _zanka_tcp_win(self, t: socket.socket) -> None:
-        """Kot Razresevalnik._zanka_tcp, za eno od vticnic (127.0.0.1 ali ::1)."""
-        t.settimeout(self.ZANKA_S)
-        while self._odprta(t):
-            try:
-                s, _ = t.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                break
-            if not self._zasedi(self._proste_tcp):
-                try:
-                    s.close()
-                except OSError:
-                    pass
-                continue
-
-            def delo(s=s):
-                try:
-                    s.settimeout(self.ROK_GLAVE_TCP_S)
-                    n = struct.unpack("!H", self._preberi(s, 2))[0]
-                    s.settimeout(10)
-                    odgovor = self._odgovori(self._preberi(s, n), True)
-                    if odgovor:
-                        s.sendall(struct.pack("!H", len(odgovor)) + odgovor)
-                except (OSError, struct.error):
-                    pass
-                finally:
-                    try:
-                        s.close()
-                    except OSError:
-                        pass
-                    self._proste_tcp.release()
-            self._zazeni_delo(delo, self._proste_tcp)
-
-
-# >>> SKUPNO Z LINUXOM (Safeer-linux 746f975 core/os_scit.py: nabor) - ne spreminjaj samo tu
 # ---------------------------------------------------------------------- nabor domen
 def _zgoscenka(ime: str) -> int:
     return int.from_bytes(hashlib.blake2b(ime.encode("utf-8", "replace"), digest_size=8).digest(), "big")
 
 
-def razcleni_seznam(besedilo: str) -> Iterable[str]:
-    """Domene iz seznama v obliki hosts (0.0.0.0 ime), RPZ (ime CNAME .) ali golih domen; komentarji stran."""
+#: Seznami v obliki AdGuard/ABP (||ime^, izjeme @@); v drugih seznamih vrstica »||« ni ime (test_razcleni_seznam).
+SEZNAMI_ABP = ("adguard-dns",)
+
+
+#: Kljuc abuse.ch v sistemski zbirki skrivnosti (core/sporocila/skrivnosti.py; nikoli v datoteki ali dnevniku).
+SKRIVNOST_ABUSECH = "scit_abusech"
+
+
+def veljaven_kljuc(k: str) -> bool:
+    """Kljuc abuse.ch: crke in stevke, 20-128 znakov - samo tako gre varno v pot naslova (isto kot TV AbuseChPravila)."""
+    return 20 <= len(k) <= 128 and all(c.isascii() and c.isalnum() for c in k)
+
+
+def ocisti_kljuc(vnos: str) -> str:
+    """Prilepljen vnos: presledki, narekovaji in nevidni znaki stran."""
+    return "".join(c for c in vnos if not c.isspace() and c not in "\"'\u200b")
+
+
+def abusech_kljuc() -> Optional[str]:
+    try:
+        from core.sporocila import skrivnosti
+        k = skrivnosti.preberi(SKRIVNOST_ABUSECH)
+    except Exception:  # noqa: BLE001
+        return None
+    return k if k and veljaven_kljuc(k) else None
+
+
+class _PreusmeritevSamoNaIstiHttps(urllib.request.HTTPRedirectHandler):
+    """Preusmeritev samo na https istega gostitelja; vse drugo je napaka PRED zahtevo (neodvisni pregled 12. 11. 2026:
+    urlopen je sledil preusmeritvi na http://127.0.0.1, http://192.168.x.x ... in sele nato preveril naslov)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://") or not isti_gostitelj(req.full_url, newurl):
+            raise urllib.error.HTTPError(req.full_url, code, "preusmeritev ni dovoljena", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _BrezPreusmeritev(urllib.request.HTTPRedirectHandler):
+    """Zahteva s kljucem ne sledi preusmeritvam (AGENTS.md, pravila iz napak izdaje 1.0.127)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "preusmeritev ni dovoljena", headers, fp)
+
+
+def preveri_kljuc(kljuc: str) -> str:
+    """Preverba pri abuse.ch: 'velja', 'neveljaven', 'oblika' ali 'ni_odgovora'. Kljuc ne gre v dnevnik."""
+    if not veljaven_kljuc(kljuc):
+        return "oblika"
+    z = urllib.request.Request(VIRI_URLHAUS.replace("{KLJUC}", kljuc), headers={"User-Agent": "Safeer"})
+    try:
+        with urllib.request.build_opener(_BrezPreusmeritev()).open(z, timeout=15) as o:  # noqa: S310 - fiksen naslov https
+            return "velja" if o.status == 200 else "ni_odgovora"
+    except urllib.error.HTTPError as e:
+        return "neveljaven" if e.code in (401, 403) else "ni_odgovora"
+    except Exception:  # noqa: BLE001
+        return "ni_odgovora"
+
+
+# ---------------------------------------------------------------------- filtri po meri (lastnik 9. 11. 2026)
+#: Kot AdGuard »Dodaj filter po meri«: uporabnik doda naslov javnega seznama domen; gre samo v nabor Scita (oglasi).
+NAJVEC_PO_MERI = 20
+
+
+def napaka_naslova(url: str) -> Optional[str]:
+    """Razlog, zakaj naslov filtra ni sprejemljiv, ali None (isto kot TV ScitPoMeriPravila.napaka)."""
+    u = (url or "").strip()
+    if not 12 <= len(u) <= 2000:
+        return "dolzina"
+    if not u.startswith("https://"):
+        return "https"
+    if any(c.isspace() or not 0x21 <= ord(c) <= 0x7E or c in "{}" for c in u):
+        return "znaki"             # { } zavrnjeni: {KLJUC} je samo za vgrajeni vir (12. 11. 2026, neodvisni pregled)
+    gostitelj = u[8:].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if "@" in gostitelj or not gostitelj or "." not in gostitelj:
+        return "gostitelj"
+    return None
+
+
+def id_po_meri(url: str) -> str:
+    return "pm-" + hashlib.sha256(url.strip().encode("utf-8")).hexdigest()[:12]
+
+
+def ime_po_meri(url: str) -> str:
+    brez = url.strip()[8:]
+    gostitelj = brez.split("/", 1)[0]
+    datoteka = brez.split("?", 1)[0].rsplit("/", 1)[-1] if "/" in brez else ""
+    return gostitelj if not datoteka or datoteka == gostitelj else "%s … %s" % (gostitelj, datoteka)
+
+
+def po_meri(mapa: str) -> List[dict]:
+    """Filtri po meri iz <mapa>/po-meri.json: [{"url", "vklop"}], samo veljavni, najvec NAJVEC_PO_MERI."""
+    try:
+        with open(os.path.join(mapa, "po-meri.json"), encoding="utf-8") as f:
+            podatki = json.load(f)
+    except (OSError, ValueError):
+        return []
+    izid, videni = [], set()
+    for x in podatki if isinstance(podatki, list) else []:
+        url = x.get("url") if isinstance(x, dict) else None
+        if isinstance(url, str) and napaka_naslova(url) is None and id_po_meri(url) not in videni:
+            videni.add(id_po_meri(url))
+            izid.append({"url": url.strip(), "vklop": bool(x.get("vklop", True))})
+    return izid[:NAJVEC_PO_MERI]
+
+
+def zapisi_po_meri(mapa: str, filtri: List[dict]) -> None:
+    os.makedirs(mapa, exist_ok=True)
+    _atomic_write(Path(mapa, "po-meri.json"), json.dumps(filtri[:NAJVEC_PO_MERI]).encode("utf-8"))
+
+
+def razcleni_seznam(besedilo: str, abp: bool = False) -> List[str]:
+    """Domene iz seznama v obliki hosts (0.0.0.0 ime), RPZ (ime CNAME .), golih domen ali AdGuard/ABP (||ime^);
+    komentarji stran. Lastnik 9. 11. 2026 (AdGuard DNS filter): izjema »@@||ime^« izpusti ime in nadrejene domene iz
+    ISTEGA seznama (nabor je »wildcard«); tocne izjeme »@@|ime^« ostanejo blokirane (isto kot TV PlainListParser)."""
+    imena: List[str] = []
+    izjeme = set()
     for v in besedilo.splitlines():
         v = v.strip()
+        if abp and v.startswith("@@||"):
+            e = v[4:].split("^", 1)[0].split("$", 1)[0].lower().rstrip(".")
+            if "." in e and re.fullmatch(r"[a-z0-9._-]{3,253}", e):
+                izjeme.add(e)
+            continue
         if not v or v[0] in "#!;$@[":
             continue
+        if abp and v.startswith("||"):
+            if not re.fullmatch(r"\|\|[A-Za-z0-9._-]+\^", v):
+                continue                    # vzorci (*), modifikatorji ($important) in poti niso ime
+            v = v[2:-1]
         deli = v.split()
         ime = deli[0]
         if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}|::1?|0\.0\.0\.0", ime):
@@ -825,9 +1101,23 @@ def razcleni_seznam(besedilo: str) -> Iterable[str]:
         ime = ime.lower().rstrip(".").lstrip("*.")
         if "." not in ime or not re.fullmatch(r"[a-z0-9._-]{3,253}", ime):
             continue
+        # Neodvisni pregled 9. 11. 2026: glava StevenBlack ima »0.0.0.0 0.0.0.0« - naslov ni ime (kot TV isHostName).
+        if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ime):
+            continue
         if ime in ("localhost", "localhost.localdomain", "broadcasthost"):
             continue
-        yield ime
+        imena.append(ime)
+    if izjeme:
+        izpusti = set()
+        for e in izjeme:
+            d = e
+            while True:
+                izpusti.add(d)
+                if "." not in d:
+                    break
+                d = d.split(".", 1)[1]
+        imena = [i for i in imena if i not in izpusti]
+    return imena
 
 
 class Nabor:
@@ -857,20 +1147,25 @@ class Nabor:
             n.kategorije.append(pari[z])
         return n
 
-    def kategorija(self, ime: str) -> Optional[str]:
+    def kategorija(self, ime: str, sme=None) -> Optional[str]:
+        """[sme] (domena -> bool): samo vnosi za domene, ki jih Scit sme blokirati (core/scit_gostitelji.py)."""
         deli = ime.split(".")
         for i in range(len(deli) - 1):
+            if sme is not None and not sme(".".join(deli[i:])):
+                continue
             z = _zgoscenka(".".join(deli[i:]))
             j = bisect.bisect_left(self.zgoscenke, z)
             if j < len(self.zgoscenke) and self.zgoscenke[j] == z:
                 return KATEGORIJE[self.kategorije[j]]
         return None
 
-    def vse_kategorije(self, ime: str) -> List[str]:
+    def vse_kategorije(self, ime: str, sme=None) -> List[str]:
         """Kategorije imena in vseh nadrejenih domen (kategorija() vrne samo najbolj natancno ujemanje)."""
         izid = []
         deli = ime.split(".")
         for i in range(len(deli) - 1):
+            if sme is not None and not sme(".".join(deli[i:])):
+                continue
             z = _zgoscenka(".".join(deli[i:]))
             j = bisect.bisect_left(self.zgoscenke, z)
             if j < len(self.zgoscenke) and self.zgoscenke[j] == z:
@@ -906,9 +1201,18 @@ class Nabor:
                 if f.read(len(cls.GLAVA)) != cls.GLAVA:
                     return None
                 n = struct.unpack("<Q", f.read(8))[0]
+                # Vrsta 44: stevilo iz datoteke brez meje je fromfile poslalo v MemoryError/OverflowError (mimo except) -
+                # Seznami() in z njim Scit se ne bi zagnal. Velikost mora ustrezati natanko n zgoscenkam in kategorijam.
+                if os.fstat(f.fileno()).st_size != len(cls.GLAVA) + 8 + 9 * n:
+                    return None
                 nabor = cls()
                 nabor.zgoscenke.fromfile(f, n)
                 nabor.kategorije.fromfile(f, n)
+                # Neodvisni pregled vrsta 44: kategorija izven KATEGORIJE je IndexError v poizvedbi (nit brez odgovora),
+                # neurejene zgoscenke tiho pokvarijo bisekcijo. Tak nabor zavrzemo - zgradi se znova iz seznamov.
+                z = nabor.zgoscenke
+                if max(nabor.kategorije, default=0) >= len(KATEGORIJE) or not all(map(operator.lt, z, z[1:])):
+                    return None
                 return nabor
         except (OSError, EOFError, struct.error):
             return None
@@ -916,29 +1220,90 @@ class Nabor:
 
 def prenesi(url: str, etag: str, cas: float = 60.0) -> Tuple[int, bytes, str]:
     """Pogojni GET; (304, b'', etag) kadar je seznam nespremenjen."""
+    return _prenesi(url, etag, cas, _PreusmeritevSamoNaIstiHttps())
+
+
+def prenesi_s_kljucem(url: str, etag: str, cas: float = 60.0) -> Tuple[int, bytes, str]:
+    """Kot prenesi, vendar brez sledenja preusmeritvam: naslov vsebuje uporabnikov kljuc (AGENTS.md, Omrezje s kljucem;
+    neodvisni pregled 13. 11. 2026, najdba 4). Preusmeritev je napaka seznama, ne sledenje."""
+    return _prenesi(url, etag, cas, _BrezPreusmeritev())
+
+
+def _prenesi(url: str, etag: str, cas: float, preusmeritve: urllib.request.HTTPRedirectHandler) -> Tuple[int, bytes, str]:
     z = urllib.request.Request(url, headers={"User-Agent": "Safeer", "Accept": "text/plain"})
     if etag:
         z.add_header("If-None-Match", etag)
     try:
-        with urllib.request.urlopen(z, timeout=cas) as o:  # noqa: S310 - fiksni naslovi https
+        with urllib.request.build_opener(preusmeritve).open(z, timeout=cas) as o:  # noqa: S310
             if not o.geturl().lower().startswith("https://") or not isti_gostitelj(url, o.geturl()):
                 return 0, b"", etag  # preusmeritev drugam: seznama ne vzamemo, ostane prejsnji
             return o.status, o.read(NAJVEC_BAJTOV + 1), o.headers.get("ETag", "") or ""
     except urllib.error.HTTPError as e:
         if e.code == 304:
             return 304, b"", etag
+        if 300 <= e.code < 400:
+            return 0, b"", etag  # prepovedana preusmeritev: seznama ne vzamemo, ostane prejsnji
         raise
 
 
 class Seznami:
     """Seznami domen na disku (kot ThreatFeedsUpdater na televizorju) + Safeerjev podpisani seznam groznj."""
 
-    def __init__(self, mapa: str, prenesi_fn=prenesi) -> None:
+    def viri(self) -> List[Tuple[str, str, str]]:
+        """Vgrajeni seznami in vklopljeni filtri po meri (oglasi; lastnik 9. 11. 2026)."""
+        return list(VIRI) + [(id_po_meri(f["url"]), f["url"], "oglasi") for f in po_meri(self.mapa) if f["vklop"]]
+
+    def dodaj_po_meri(self, url: str) -> str:
+        """Prenese in preveri seznam (HTTPS, ne HTML, vsaj eno ime), nato ga doda. 'dodan', 'naslov', 'ni_seznam',
+        'ze_dodan' ali 'polno'. Klic iz niti mostu (omrezje)."""
+        url = (url or "").strip()
+        if napaka_naslova(url):
+            return "naslov"
+        filtri = po_meri(self.mapa)
+        if any(id_po_meri(f["url"]) == id_po_meri(url) for f in filtri):
+            return "ze_dodan"
+        if len(filtri) >= NAJVEC_PO_MERI:
+            return "polno"
+        try:
+            koda, telo, _etag = self.prenesi(url, "")
+        except Exception:  # noqa: BLE001
+            return "ni_seznam"
+        glava = telo[:2048].decode("utf-8", "replace").lower() if telo else ""
+        if koda != 200 or not telo or len(telo) > NAJVEC_BAJTOV or "<html" in glava or "<!doctype" in glava:
+            return "ni_seznam"
+        if not razcleni_seznam(telo.decode("utf-8", "replace"), abp=True):
+            return "ni_seznam"
+        # CodeRabbit 9. 11. 2026: po prenosu (lahko traja) seznam znova preberemo pod zaklepom - hkratna sprememba ostane.
+        with self._po_meri_kljuc:
+            filtri = po_meri(self.mapa)
+            if any(id_po_meri(f["url"]) == id_po_meri(url) for f in filtri):
+                return "ze_dodan"
+            if len(filtri) >= NAJVEC_PO_MERI:
+                return "polno"
+            zapisi_po_meri(self.mapa, filtri + [{"url": url, "vklop": True}])
+        threading.Thread(target=self.osvezi, name="safeer-scit-po-meri", daemon=True).start()
+        return "dodan"
+
+    def nastavi_po_meri(self, ident: str, vklop: Optional[bool]) -> None:
+        """vklop True/False preklopi, None odstrani; nabor se zgradi znova (brez prenosa izklopljenih)."""
+        with self._po_meri_kljuc:
+            filtri = po_meri(self.mapa)
+            if vklop is None:
+                filtri = [f for f in filtri if id_po_meri(f["url"]) != ident]
+            else:
+                filtri = [dict(f, vklop=bool(vklop)) if id_po_meri(f["url"]) == ident else f for f in filtri]
+            zapisi_po_meri(self.mapa, filtri)
+        threading.Thread(target=self.osvezi_in_zgradi, name="safeer-scit-po-meri", daemon=True).start()
+
+    def __init__(self, mapa: str, prenesi_fn=prenesi, kljuc_fn=abusech_kljuc) -> None:
         self.mapa = mapa
         self.prenesi = prenesi_fn
+        self.kljuc_fn = kljuc_fn
         self.nabor: Nabor = Nabor.nalozi(os.path.join(mapa, "domene.bin")) or Nabor()
         self.meta: dict = self._preberi_meta()
         self.napaka = ""
+        #: Naslovi IPv4 groznj (Feodo) za blokado po IP odgovora; z diska, osvezi jih _osvezi_ip.
+        self.ip_nabor: frozenset = self._preberi_ip()
         self.storitev = None
         self._nit: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -954,9 +1319,20 @@ class Seznami:
         try:
             with open(self._meta_pot(), encoding="utf-8") as f:
                 m = json.load(f)
-            return m if isinstance(m, dict) else {}
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return {}
+        # Fuzzing vrsta 44: napacna vrsta ({"cas": "x"}, seznam namesto slovarja) je v _do_naslednje ustavila nit
+        # osvezevanja za vedno in podrla stanje(); obdrzimo samo vrednosti z vrsto, ki jo koda bere.
+        st = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) < 1e15  # noqa: E731
+        izid: dict = {}
+        for k, v in (m.items() if isinstance(m, dict) else ()):
+            if k in ("cas", "napaka"):
+                if st(v) if k == "cas" else isinstance(v, str):
+                    izid[k] = v
+            elif isinstance(v, dict):
+                izid[k] = {p: x for p, x in v.items() if p in ("cas", "domen") and st(x) or p == "etag" and isinstance(x, str)
+                           and len(x) <= 256 and x.isascii() and x.isprintable()}
+        return izid
 
     def _zapisi_meta(self) -> None:
         from core import shramba_json
@@ -1004,14 +1380,39 @@ class Seznami:
     def _do_naslednje(self) -> float:
         return max(PRVA_OSVEZITEV, OSVEZITEV - (time.time() - float(self.meta.get("cas", 0) or 0)))
 
+    #: Branje in zapis filtrov po meri skupaj (CodeRabbit 9. 11. 2026).
+    _po_meri_kljuc = threading.Lock()
+
+    #: Ena osvezitev naenkrat (lastnik 9. 11. 2026: filter po meri sprozi osvezitev iz svoje niti, poleg redne zanke).
+    _osvezi_kljuc = threading.Lock()
+
     def osvezi(self) -> bool:
         """Prenese spremenjene sezname in na novo zgradi nabor; ob napaki ostane prejsnji."""
+        with self._osvezi_kljuc:
+            return self._osvezi()
+
+    def osvezi_in_zgradi(self) -> None:
+        with self._osvezi_kljuc:
+            try:
+                self._osvezi()
+            finally:
+                self._zgradi()
+
+    def _osvezi(self) -> bool:
         os.makedirs(self.mapa, exist_ok=True)
         spremenjeno, napake = False, []
-        for oznaka, url, _kat in VIRI:
+        for oznaka, url, _kat in self.viri():
             m = self.meta.get(oznaka, {})
+            if oznaka == "urlhaus" and "{KLJUC}" in url:   # samo vgrajeni vir; filter po meri ne dobi kljuca abuse.ch
+                kljuc = self.kljuc_fn()
+                if not kljuc or not veljaven_kljuc(kljuc):
+                    continue            # brez kljuca uporabnika: zadnja kopija ostane, ni napaka
+                url = url.replace("{KLJUC}", kljuc)
+                prenos = prenesi_s_kljucem if self.prenesi is prenesi else self.prenesi   # preizkusi podtaknejo svoj prenos
+            else:
+                prenos = self.prenesi
             try:
-                koda, telo, etag = self.prenesi(url, m.get("etag", ""))
+                koda, telo, etag = prenos(url, m.get("etag", ""))
             except Exception as e:  # noqa: BLE001
                 napake.append("%s: %s" % (oznaka, e.__class__.__name__))
                 continue
@@ -1024,8 +1425,8 @@ class Seznami:
             if "<html" in glava or "<!doctype" in glava:
                 napake.append("%s: html" % oznaka)
                 continue
-            domen = sum(1 for _ in razcleni_seznam(telo.decode("utf-8", "replace")))
-            if domen < (NAJMANJ_DOMEN if oznaka.startswith("hagezi") else 1):
+            domen = len(set(razcleni_seznam(telo.decode("utf-8", "replace"), abp=oznaka in SEZNAMI_ABP or oznaka.startswith("pm-"))))
+            if domen < (NAJMANJ_DOMEN if oznaka.startswith("hagezi") or oznaka in ("stevenblack", "adguard-dns") else 1):
                 napake.append("%s: %d domen" % (oznaka, domen))
                 continue
             _atomic_write(Path(self.mapa, oznaka + ".txt"), telo)
@@ -1033,6 +1434,10 @@ class Seznami:
             spremenjeno = True
         if spremenjeno or not len(self.nabor):
             self._zgradi()
+        try:
+            self._osvezi_ip(napake)
+        except Exception as e:  # noqa: BLE001 - seznam IP ne sme zrusiti osvezitve domen
+            napake.append("ip: %s" % e.__class__.__name__)
         self.meta["cas"] = time.time()
         self.napaka = "; ".join(napake)
         self.meta["napaka"] = self.napaka
@@ -1042,15 +1447,58 @@ class Seznami:
             pass
         return not napake
 
+    def _preberi_ip(self) -> frozenset:
+        vsi = set()
+        for oznaka, _url in VIRI_IP:
+            try:
+                pot = os.path.join(self.mapa, oznaka + ".ip.txt")
+                if os.path.getsize(pot) > NAJVEC_BAJTOV_IP:
+                    continue
+                with open(pot, encoding="utf-8", errors="replace") as f:
+                    vsi |= razcleni_ip_seznam(f.read())
+            except OSError:
+                continue
+        return frozenset(vsi)
+
+    def _osvezi_ip(self, napake: List[str]) -> bool:
+        """Prenese sezname naslovov IPv4; ob napaki ostane zadnja kopija."""
+        spremenjeno = False
+        for oznaka, url in VIRI_IP:
+            kljuc = "ip-" + oznaka
+            m = self.meta.get(kljuc, {})
+            try:
+                koda, telo, etag = self.prenesi(url, m.get("etag", ""))
+            except Exception as e:  # noqa: BLE001
+                napake.append("%s: %s" % (oznaka, e.__class__.__name__))
+                continue
+            if koda == 304 and os.path.exists(os.path.join(self.mapa, oznaka + ".ip.txt")):
+                continue
+            if koda != 200 or len(telo) > NAJVEC_BAJTOV_IP:
+                napake.append("%s: %s" % (oznaka, koda))
+                continue
+            glava = telo[:2048].decode("utf-8", "replace").lower()
+            if "<html" in glava or "<!doctype" in glava:
+                napake.append("%s: html" % oznaka)
+                continue
+            _atomic_write(Path(self.mapa, oznaka + ".ip.txt"), telo)
+            self.meta[kljuc] = {"etag": etag, "cas": time.time()}
+            spremenjeno = True
+        if spremenjeno:
+            self.ip_nabor = self._preberi_ip()
+        return spremenjeno
+
+    def ip_groznje(self, naslov: str) -> bool:
+        return naslov in self.ip_nabor
+
     def _zgradi(self) -> None:
         def domene():
-            for oznaka, _url, kat in VIRI:
+            for oznaka, _url, kat in self.viri():
                 try:
                     with open(os.path.join(self.mapa, oznaka + ".txt"), encoding="utf-8", errors="replace") as f:
                         besedilo = f.read()
                 except OSError:
                     continue
-                for ime in razcleni_seznam(besedilo):
+                for ime in razcleni_seznam(besedilo, abp=oznaka in SEZNAMI_ABP or oznaka.startswith("pm-")):
                     yield ime, kat
         nabor = Nabor.iz_domen(domene())
         if len(nabor):
@@ -1065,10 +1513,21 @@ class Seznami:
     def kategorija(self, ime: str) -> Optional[str]:
         if not ime or "." not in ime or je_krajevno(ime):
             return None
+        # DNS pozna samo ime, ne poti (5. 11. 2026): koren Googla (iskanje, prijava) nikoli; na skupnem gostitelju z
+        # uporabnisko vsebino (sites.google.com, storage.googleapis.com) noben vnos GROZNJE - en vnos bi vzel vso
+        # platformo; vnos za celotno domeno (google.com, web.app) ne velja za gostitelje pod njo.
+        vrsta = scit_gostitelji.vrsta(ime)
+        if vrsta == scit_gostitelji.KOREN:
+            return None
         if je_zasciten(ime):
             return self.kategorija_groznje(ime)     # oglasi ne, groznja vedno (4. 11. 2026)
         with self._kljuc:
-            k = self.nabor.kategorija(ime)
+            k = self.nabor.kategorija(ime, scit_gostitelji.sme_gostitelj)
+            if not k and vrsta == scit_gostitelji.VSEBINA:
+                # Izrecen gostitelj OGLASOV pod skupno infrastrukturo ostane blokiran (hagezi-pro 5. 11. 2026: 5 imen,
+                # npr. afs.googleusercontent.com, displayads-formats.googleusercontent.com); groznja tu ne velja.
+                oglas = self.nabor.kategorija(ime, _sme_oglas)
+                k = oglas if oglas == KATEGORIJA_PREMORA else None
         if k:
             return k
         if _je_telemetrija(ime):
@@ -1076,25 +1535,29 @@ class Seznami:
         s = self.storitev
         if s is not None and s.loaded.is_set():
             try:
-                k = s.store.match_host(ime)
-            except Exception:
+                k = s.store.match_host(ime, scit_gostitelji.sme_gostitelj)
+            except Exception as e:  # noqa: BLE001 - poskodovan seznam: brskanje ne zastane, seznam se popravi (13. 11. 2026)
                 k = None
+                s.popravi(e.__class__.__name__)
             if k in KATEGORIJA_SEZNAMA_GROZNJ:
                 return KATEGORIJA_SEZNAMA_GROZNJ[k]
         return None
 
     def kategorija_groznje(self, ime: str) -> Optional[str]:
         """Kategorija GROZNJE (ne oglasov) imena ali katere nadrejene domene - v naboru ali v podpisanem seznamu
-        grozenj; None, ce ni groznja."""
+        grozenj; None, ce ni groznja. Koren Googla in skupni gostitelj nikoli (kot kategorija())."""
+        if not scit_gostitelji.sme_gostitelj(ime):
+            return None
         with self._kljuc:
-            for k in self.nabor.vse_kategorije(ime):
+            for k in self.nabor.vse_kategorije(ime, scit_gostitelji.sme_gostitelj):
                 if k != KATEGORIJA_PREMORA:
                     return k
         s = self.storitev
         if s is not None and s.loaded.is_set():
             try:
-                k = s.store.match_host(ime)
-            except Exception:  # noqa: BLE001 - seznam groženj ni berljiv: raje blokirano (fail-closed)
+                k = s.store.match_host(ime, scit_gostitelji.sme_gostitelj)
+            except Exception as e:  # noqa: BLE001 - seznam groženj ni berljiv: raje blokirano (fail-closed), popravilo v ozadju
+                s.popravi(e.__class__.__name__)
                 return "groznje"
             if k in KATEGORIJA_SEZNAMA_GROZNJ:
                 return KATEGORIJA_SEZNAMA_GROZNJ[k]
@@ -1107,381 +1570,667 @@ class Seznami:
 
     def stanje(self) -> dict:
         st = {"domen": len(self.nabor), "posodobljeno": float(self.meta.get("cas", 0) or 0), "napakaSeznamov": self.napaka,
-              "seznami": {o: int(self.meta.get(o, {}).get("domen", 0) or 0) for o, _u, _k in VIRI}}
+              "seznami": {o: int(self.meta.get(o, {}).get("domen", 0) or 0) for o, _u, _k in self.viri()},
+              "poMeri": [{"id": id_po_meri(f["url"]), "url": f["url"], "ime": ime_po_meri(f["url"]), "vklop": f["vklop"],
+                          "domen": int(self.meta.get(id_po_meri(f["url"]), {}).get("domen", 0) or 0)} for f in po_meri(self.mapa)]}
         if self.storitev is not None:
             try:
                 st["pravil"] = int(self.storitev.status().get("rules") or 0)
             except Exception:
                 st["pravil"] = 0
         return st
-# <<< SKUPNO Z LINUXOM (nabor)
 
 
-# ---------------------------------------------------------------------- Windows: DNS vmesnikov (PowerShell DnsClient)
-#: PowerShell za narekovaj steje tudi tipografske (U+2018-U+201B): v nizu jih podvojimo vse.
-_NAREKOVAJI = ("'", "\u2018", "\u2019", "\u201a", "\u201b")
+_skupni: Optional[Seznami] = None
+_skupni_kljuc = threading.Lock()
 
 
-def ps_niz(besedilo) -> str:
-    """Besedilo kot niz PowerShell v enojnih narekovajih. Prej je bilo ime vmesnika v ukaz vstavljeno brez ubeznice:
-    ime z narekovajem je niz koncalo, ostanek imena se je izvedel kot ukaz (s pravicami Safeer OS)."""
-    s = str(besedilo)
-    for z in _NAREKOVAJI:
-        s = s.replace(z, z + z)
-    return "'" + s + "'"
+def skupni_seznami(zazeni: bool = True) -> Seznami:
+    """Seznami v obicajni mapi, eni za proces: Scit in brskalnik (izbira DNS »Safeer Scit«) delita isti nabor in en
+    prenos (ne podvajamo seznamov). zazeni=False samo prebere nabor z diska (brez prenosov)."""
+    global _skupni
+    with _skupni_kljuc:
+        if _skupni is None:
+            _skupni = Seznami(podatkovna_mapa())
+        if zazeni:
+            _skupni.zazeni("brskalnik")
+        return _skupni
 
 
-def veljavno_ime_vmesnika(ime) -> bool:
-    v = str(ime or "")
-    return 0 < len(v) <= 256 and not any(ord(c) < 32 or ord(c) == 127 for c in v)
+def tekoci_scit(cas: float = 0.3) -> int:
+    """Vrata Scita NASEGA uporabnika, ki tece na tem racunalniku, ali 0. Najprej razresevalnik v tem procesu; sicer
+    vrata, ki jih drzi samo nas uid (lastniki_vrat) in na katerih odgovori Scit (KANAREK_DOH: NXDOMAIN z istim ID).
+    Tujih vrat (drug uporabnik, proces, ki je vrata zasedel prvi) brskalnik ne uporabi: videl bi vsa imena."""
+    if _AKTIVNA_VRATA:
+        return min(_AKTIVNA_VRATA)
+    for vrata in VRATA:
+        if vrata_nasa(vrata) and _odgovori_kanarcku(vrata, cas):
+            return vrata
+    return 0
 
 
-def _powershell(skripta: str, cas: float = 8.0) -> Tuple[int, str]:
-    """Skripta kot -EncodedCommand (UTF-16LE, base64): brez se ene plasti narekovajev ukazne vrstice. Izpis UTF-8."""
-    if sys.platform != "win32":
-        return 127, ""
-    uvod = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$ProgressPreference = 'SilentlyContinue'\n"
-    kodirano = base64.b64encode((uvod + skripta).encode("utf-16-le")).decode("ascii")
+# ---------------------------------------------------------------------- systemd-resolved
+def vmesniki_povezani() -> List[str]:
+    if sys.platform == "win32":
+        return _windows().vmesniki_povezani()
+    koda, izpis = _zazeni(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device"])
+    izhod = []
+    if koda != 0:
+        return izhod
+    for v in izpis.splitlines():
+        d = v.split(":")
+        if len(d) >= 3 and d[1] in ("ethernet", "wifi") and d[2] == "connected":
+            izhod.append(d[0])
+    return izhod
+
+
+def programi_uporabljajo_resolved(resolv_conf: str = "/etc/resolv.conf", nsswitch: str = "/etc/nsswitch.conf") -> bool:
+    """Ali programi imena res razresujejo prek systemd-resolved: v /etc/resolv.conf je samo njegov posrednik
+    (127.0.0.53 ali .54) ali pa je v nsswitch.conf modul »resolve«.
+
+    Kjer ni tako - racunalnik ima svoj streznik DNS (Pi-hole, AdGuard Home, dnsmasq; `DNSStubListener=no`) ali
+    resolv.conf pise kdo drug - nasa nastavitev v systemd-resolved ne bi filtrirala nicesar. Se huje: resolved bi v
+    resolv.conf zapisal streznik usmerjevalnika in s tem zaobsel uporabnikov lastni filter."""
+    for v in (vsebina_gostitelja(nsswitch) or "").splitlines():
+        deli = v.split("#", 1)[0].split()
+        if deli and deli[0] == "hosts:" and "resolve" in deli[1:]:
+            return True
+    besedilo = vsebina_gostitelja(resolv_conf)
+    if besedilo is None:
+        return False
+    strezniki = [d[1] for d in (v.split("#", 1)[0].split() for v in besedilo.splitlines()) if len(d) > 1 and d[0] == "nameserver"]
+    return bool(strezniki) and all(s in ("127.0.0.53", "127.0.0.54") for s in strezniki)
+
+
+def vsebina_gostitelja(pot: str) -> Optional[str]:
+    """Vsebina sistemske datoteke; None, ce je ni. V peskovniku Flatpak jo preberemo na gostitelju: /etc/resolv.conf je
+    tam zrcalo, ki zamuja (in po menjavi simbolne povezave lahko ostane staro), /etc/nsswitch.conf pa pripada
+    runtime-u, ne racunalniku."""
+    if v_flatpaku():
+        koda, izpis = _zazeni(["flatpak-spawn", "--host", "cat", pot])
+        return izpis if koda == 0 else None
     try:
-        r = subprocess.run([_sistemski(*POWERSHELL), "-NoProfile", "-NonInteractive", "-EncodedCommand", kodirano],
-                           capture_output=True, timeout=cas, creationflags=_BREZ_OKNA)
-        return r.returncode, (r.stdout or b"").decode("utf-8", "replace")
-    except Exception:  # noqa: BLE001 - brez PowerShella: kot napaka
-        return 1, ""
-
-
-#: Povezani vmesniki z vsem, kar Scit potrebuje, v enem klicu (prej trije do pet klicev PowerShell na pregled):
-#: trenutni strezniki IPv4 in IPv6, DNS iz DHCP (register; ostane, tudi ko je na vmesniku Scit) in rocni strezniki.
-BERI_VMESNIKE = r"""
-$ErrorActionPreference = 'SilentlyContinue'
-$izid = @()
-foreach ($a in @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' })) {
-  $g = [string]$a.InterfaceGuid
-  $p4 = Get-ItemProperty -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\' + $g)
-  $p6 = Get-ItemProperty -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\' + $g)
-  $d6 = ''
-  if ($p6 -and $p6.Dhcpv6DNSServers) { $d6 = (($p6.Dhcpv6DNSServers | ForEach-Object { $_.ToString('x2') }) -join '') }
-  $izid += [pscustomobject]@{
-    ime = [string]$a.Name; indeks = [int]$a.ifIndex
-    v4 = @((Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4).ServerAddresses)
-    v6 = @((Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv6).ServerAddresses)
-    dhcp4 = [string]$p4.DhcpNameServer; staticni4 = [string]$p4.NameServer
-    dhcp6 = $d6; staticni6 = [string]$p6.NameServer
-  }
-}
-'SAFEER-VMESNIKI ' + (ConvertTo-Json -InputObject @($izid) -Compress -Depth 3)
-"""
-_OZNAKA_VMESNIKOV = "SAFEER-VMESNIKI "
-#: Tuji javni razresevalniki, ki jih je starejsi Scit za Windows (do 1.0.153) sam vpisal na vmesnik za 127.0.0.1, kadar
-#: ni nasel DNS usmerjevalnika. Niso krajevni DNS: ob prevzemu takega vmesnika jih ne vzamemo za streznike naprej.
-STARI_TUJI = ("1.1.1.1", "9.9.9.9", "8.8.8.8")
-
-
-def _surovi(vrednost) -> List[str]:
-    if isinstance(vrednost, str):
-        vrednost = [vrednost]
-    return [str(v).strip() for v in (vrednost or []) if isinstance(v, str) and v.strip()]
-
-
-def naslovi_dns(vrednosti, indeks: int = 0) -> List[str]:
-    """Veljavni strezniki DNS omrezja (brez zanke, nedolocenega in vecvrocnega). Povezavno-lokalni IPv6 dobi %indeks
-    vmesnika - brez njega ga vticnica ne doseze (prej je Scit IPv6 DNS omrezja izpustil)."""
-    if isinstance(vrednosti, str):
-        vrednosti = re.split(r"[\s,;]+", vrednosti)
-    izid: List[str] = []
-    for v in vrednosti or []:
-        if not isinstance(v, str) or not v.strip():
-            continue
-        try:
-            ip = ipaddress.ip_address(v.strip().split("%", 1)[0])
-        except ValueError:
-            continue
-        if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
-            continue
-        n = str(ip)
-        if ip.version == 6 and ip.is_link_local and indeks:
-            n = za_vticnico(n, str(int(indeks)))
-        if n not in izid:
-            izid.append(n)
-    return izid
-
-
-def _dhcp6(hex_niz: str) -> List[str]:
-    h = re.sub(r"[^0-9a-fA-F]", "", str(hex_niz or ""))
-    return [str(ipaddress.IPv6Address(bytes.fromhex(h[i:i + 32]))) for i in range(0, len(h) - len(h) % 32, 32)]
-
-
-def razcleni_vmesnike(izpis: str) -> Optional[List[dict]]:
-    """Izpis BERI_VMESNIKE -> [{ime, indeks, v4, v6, dhcp, staticni}]; None, ce izpisa ni mogoce prebrati."""
-    for vrstica in str(izpis or "").splitlines():
-        if vrstica.startswith(_OZNAKA_VMESNIKOV):
-            try:
-                podatki = json.loads(vrstica[len(_OZNAKA_VMESNIKOV):])
-            except ValueError:
-                return None
-            break
-    else:
+        with open(pot, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
         return None
-    if isinstance(podatki, dict):
-        podatki = [podatki]
-    izid: List[dict] = []
-    for p in podatki if isinstance(podatki, list) else []:
-        if not isinstance(p, dict) or not veljavno_ime_vmesnika(p.get("ime")):
-            continue
-        try:
-            indeks = max(0, int(p.get("indeks") or 0))
-        except (TypeError, ValueError):
-            indeks = 0
-        try:
-            dhcp6 = _dhcp6(p.get("dhcp6") or "")
-        except ValueError:
-            dhcp6 = []
-        izid.append({"ime": str(p["ime"]), "indeks": indeks, "v4": _surovi(p.get("v4")), "v6": _surovi(p.get("v6")),
-                     "dhcp": naslovi_dns(str(p.get("dhcp4") or ""), indeks) + naslovi_dns(dhcp6, indeks),
-                     "staticni": naslovi_dns(str(p.get("staticni4") or ""), indeks)
-                     + naslovi_dns(str(p.get("staticni6") or ""), indeks)})
-        if len(izid) >= NAJVEC_VMESNIKOV:
-            break
-    return izid
 
 
-def beri_vmesnike() -> Optional[List[dict]]:
-    koda, izpis = _powershell(BERI_VMESNIKE, 20.0)
-    return razcleni_vmesnike(izpis) if koda == 0 else None
+#: Ostanki odstranjenega Pi-hole (izmerjeno na prenosniku lastnika 2. 11. 2026) in mapa, kamor jih »Popravi« premakne.
+PIHOLE_OSTANKI = ("/etc/systemd/resolved.conf.d/pi-hole.conf",
+                  "/etc/systemd/resolved.conf.d/90-pi-hole-disable-stub-listener.conf")
+PIHOLE_ODLOZENO = "/etc/systemd/resolved-pihole-odlozeno"
+#: Fiksen ukaz za root (brez podatkov iz uporabnikovih datotek, AGENTS.md »Root prek pkexec«).
+POPRAVI_PIHOLE_UKAZ = ("mkdir -p " + PIHOLE_ODLOZENO + " && for f in " + " ".join(PIHOLE_OSTANKI) +
+                       "; do [ -f \"$f\" ] && mv -f \"$f\" " + PIHOLE_ODLOZENO + "/; done; systemctl restart systemd-resolved")
 
 
-def krajevni_dns(v: dict, spomin: Optional[dict]) -> Tuple[List[str], Optional[dict]]:
-    """(strezniki naprej za vmesnik, nov zapis spomina ali None). Krajevni DNS je, kar je imel vmesnik pred Scitom:
-      - na vmesniku so strezniki omrezja, ne Scit: ti; zapomnimo si jih (in ali so rocni, za povrnitev);
-      - na vmesniku je Scit (tudi starejsi, z rezervo za sabo): rocni od prej (spomin), sicer DHCP iz registra (velja
-        tudi po menjavi omrezja), sicer zadnji zapomnjeni. Nikoli tuj javni razresevalnik, ki ga je vpisal Scit sam."""
-    indeks = int(v.get("indeks") or 0)
-    nas = NASLOV in v.get("v4", [])
-    tuji = naslovi_dns(list(v.get("v4", [])) + list(v.get("v6", [])), indeks)
-    spomin = spomin if isinstance(spomin, dict) else {}
-    if tuji and not nas:
-        zapis = {"strezniki": tuji, "staticni": list(v.get("staticni") or [])}
-        return tuji, (zapis if zapis != spomin else None)
-    staticni = naslovi_dns(spomin.get("staticni") or [], indeks)
-    if staticni:
-        return staticni, None
-    if v.get("dhcp"):
-        return list(v["dhcp"]), None
-    zapomnjeni = naslovi_dns(spomin.get("strezniki") or [], indeks)
-    if zapomnjeni:
-        return zapomnjeni, None
-    return [s for s in tuji if s not in STARI_TUJI], None
-
-
-def na_scitu(v: dict, z_ipv6: bool) -> Tuple[bool, bool]:
-    """(IPv4 vmesnika je samo Scit, IPv6 vmesnika ima streznike mimo Scita)."""
-    return set(v.get("v4", [])) == {NASLOV}, bool(naslovi_dns(v.get("v6", [])))
-
-
-def _ukaz_usmeri(vmesnik: str, strezniki: List[str]) -> str:
-    return "Set-DnsClientServerAddress -InterfaceAlias %s -ServerAddresses @(%s) -ErrorAction Stop" % (
-        ps_niz(vmesnik), ", ".join(ps_niz(s) for s in strezniki))
-
-
-def usmeri(vmesnik: str, z_ipv6: bool = True) -> str:
-    """DNS vmesnika SAMO na Scit (127.0.0.1, z IPv6 se ::1): "ok", "brez_ipv6" (IPv6 ni slo, IPv4 je) ali "" (ni slo).
-    Brez DNS usmerjevalnika za Scitom: Windows bi ga vprasal mimo Scita (prej drugi streznik, rok 2,5 s)."""
-    if not veljavno_ime_vmesnika(vmesnik):
-        return ""
-    if z_ipv6 and _powershell(_ukaz_usmeri(vmesnik, [NASLOV, NASLOV6]))[0] == 0:
-        return "ok"
-    if _powershell(_ukaz_usmeri(vmesnik, [NASLOV]))[0] == 0:
-        return "brez_ipv6" if z_ipv6 else "ok"
-    if sys.platform == "win32" and '"' not in vmesnik:
-        try:
-            r = subprocess.run([_sistemski(*NETSH), "interface", "ipv4", "set", "dnsservers", "name=" + vmesnik,
-                                "static", NASLOV, "primary"], capture_output=True, timeout=8, creationflags=_BREZ_OKNA)
-            if r.returncode == 0:
-                return "brez_ipv6" if z_ipv6 else "ok"
-        except Exception:  # noqa: BLE001
-            pass
+def razlog_nemoznosti() -> str:
+    """'' = Scit lahko dela; 'ni_resolved' = ni systemd-resolved ali NetworkManagerja; 'lastni_dns' = programi
+    sprasujejo drug streznik DNS (ne systemd-resolved)."""
+    if sys.platform == "win32":
+        return _windows().razlog_nemoznosti()
+    if shutil.which("resolvectl") is None or shutil.which("nmcli") is None or \
+            _zazeni(["systemctl", "is-active", "systemd-resolved"])[1].strip() != "active":
+        return "ni_resolved"
+    if not programi_uporabljajo_resolved():
+        # Lastnik 2. 11. 2026: odstranjen Pi-hole je pustil nastavitve, ki izklopijo stub resolved (DNSStubListener=no) -
+        # to ni uporabnikov streznik DNS, ampak ostanek, ki ga gumb »Popravi« pospravi.
+        if PIHOLE_OSTANKI and any(vsebina_gostitelja(p) is not None for p in PIHOLE_OSTANKI) and \
+                _zazeni(["systemctl", "is-active", "pihole-FTL"])[1].strip() != "active":
+            return "pihole_ostanek"
+        return "lastni_dns"
     return ""
 
 
-def _ukaz_povrni(vmesnik: str, staticni: Iterable[str] = ()) -> str:
-    """Vmesnik spet dobi DNS sistema (DHCP); ce je imel rocne streznike, se te (samo veljavni naslovi IP)."""
-    ukaz = "Set-DnsClientServerAddress -InterfaceAlias %s -ResetServerAddresses -ErrorAction Stop" % ps_niz(vmesnik)
-    rocni: List[str] = []
-    for s in staticni or ():
+def dns_vmesnika(vmesnik: str) -> str:
+    if sys.platform == "win32":
+        return _windows().dns_vmesnika(vmesnik)
+    koda, izpis = _zazeni(["resolvectl", "dns", vmesnik])
+    return izpis.split(":", 1)[1].strip() if koda == 0 and ":" in izpis else ""
+
+
+def domene_vmesnika(vmesnik: str) -> List[str]:
+    koda, izpis = _zazeni(["resolvectl", "domain", vmesnik])
+    return izpis.split(":", 1)[1].split() if koda == 0 and ":" in izpis else []
+
+
+def uredi_domene(vmesnik: str) -> None:
+    """Iskalne domene vmesnika naj bodo taksne, kot jih je dolocil NetworkManager. Razlicice do 0.4.42 so jih
+    zamenjale z usmerjevalno domeno »~.« (kratka domaca imena, npr. »nas«, se potem niso razresila), ob izklopu pa z
+    `resolvectl revert` pobrisale; kdor posodobi sredi seje, ima na vmesniku se to stanje - tu ga popravimo."""
+    if sys.platform == "win32":
+        return _windows().uredi_domene(vmesnik)
+    trenutne = domene_vmesnika(vmesnik)
+    if trenutne and trenutne != ["~."]:
+        return
+    if pomocnik():
+        _pomocnik("domene", vmesnik)          # pomocnik domene NetworkManagerja prebere sam
+        return
+    zelene = nm_domene(vmesnik)
+    if zelene != trenutne:
+        _zazeni(NASTAVI + ["domain", vmesnik] + (zelene or [""]), cas=30.0)
+
+
+#: Klici, ki spreminjajo nastavitve. resolvectl bi brez dovoljenja odprl okno za geslo (zastavice
+#: --no-ask-password systemd 255 se ne pozna) - ob zagonu, ob izhodu ali iz straze vsakih 20 s. Zato jih klicemo
+#: samo, kadar `pravilo_namesceno()` (polkit vprasan brez interakcije) pove, da smemo.
+NASTAVI = ["resolvectl"]
+
+
+#: To datoteko systemd-resolved zapise na novo ob vsaki spremembi streznikov DNS kateregakoli vmesnika.
+RESOLV_UPLINK = "/run/systemd/resolve/resolv.conf"
+PREGLED_S = 20.0
+UTRIP_S = 2.0
+
+
+def znak_dns() -> Tuple[int, int]:
+    """Casa zadnje spremembe nastavitev DNS: datoteka systemd-resolved in /etc/resolv.conf (0, ce datoteke ni). V
+    peskovniku Flatpak prve ni; druga je tam zrcalo gostiteljeve in se ob menjavi omrezja prav tako spremeni."""
+    if sys.platform == "win32":
+        return _windows().znak_dns()
+    def cas(pot: str) -> int:
         try:
-            n = str(ipaddress.ip_address(str(s).split("%", 1)[0]))
-        except ValueError:
-            continue
-        if n not in rocni and n not in (NASLOV, NASLOV6):
-            rocni.append(n)
-    if rocni:
-        ukaz += "; " + _ukaz_usmeri(vmesnik, rocni)
-    return ukaz
+            return os.stat(pot).st_mtime_ns
+        except OSError:
+            return 0
+    return cas(RESOLV_UPLINK), cas("/etc/resolv.conf")
 
 
-def povrni(vmesnik: str, staticni: Iterable[str] = ()) -> bool:
-    if not veljavno_ime_vmesnika(vmesnik):
+def nekdo_poslusa(vrata: int) -> bool:
+    """Ali na nasih vratih tece razresevalnik (tega ali drugega prijavljenega uporabnika)."""
+    if sys.platform == "win32":
+        return _windows().nekdo_poslusa(vrata)
+    try:
+        with socket.create_connection((NASLOV, vrata), timeout=0.5):
+            return True
+    except OSError:
         return False
-    return _powershell(_ukaz_povrni(vmesnik, staticni))[0] == 0
+
+
+#: Najmanjsi uid prijavljenega cloveka (login.defs UID_MIN); sistemski uporabniki in »nobody« (Flatpak tuje uid-je
+#: pokaze kot 65534) Scita nikoli ne poganjajo.
+UID_CLOVEKA = 1000
+UID_NOBODY = 65534
+
+
+def _naslov_iz_proc(hex_naslov: str) -> str:
+    """Lokalni naslov iz /proc/net/{udp,tcp}[6]: jedro izpise 32-bitne besede v vrstnem redu bajtov gostitelja."""
+    import sys
+    try:
+        surovo = bytes.fromhex(hex_naslov)
+    except ValueError:
+        return ""
+    if sys.byteorder == "little":
+        surovo = b"".join(surovo[i:i + 4][::-1] for i in range(0, len(surovo), 4))
+    try:
+        ip = ipaddress.ip_address(surovo)
+    except ValueError:
+        return ""
+    preslikan = getattr(ip, "ipv4_mapped", None)
+    return "::ffff:%s" % preslikan if preslikan is not None else str(ip)
+
+
+#: Naslovi vticnic, ki bi dobile paket, poslan na 127.0.0.1:<vrata>: tocno ta naslov ali »vsi« (IPv4 in IPv6 brez
+#: V6ONLY, ki ga /proc ne pokaze - zato steje).
+_SPREJMEJO_LOOPBACK = frozenset({"127.0.0.1", "0.0.0.0", "::", "::ffff:127.0.0.1"})
+
+
+def lastniki_vrat(vrata: int, mapa: str = "/proc/net") -> Optional[set]:
+    """Uid-ji lastnikov vticnic (UDP in poslusajoce TCP), ki bi sprejele poizvedbo na 127.0.0.1:<vrata>; prazna
+    mnozica = nihce; None = tega na tem sistemu ni mogoce ugotoviti (ni /proc/net).
+
+    Vrata 5354-5357 lahko prvi zasede katerikoli lokalni proces (pregled 18. 10. 2026): ce bi brskalnik ali systemd-
+    resolved tak »Scit« sprejel, bi tuji proces videl in ponarejal vsa imena. Zato pred uporabo preverimo lastnika."""
+    izid: set = set()
+    prebrano = False
+    for ime, samo_poslusajoce in (("udp", False), ("udp6", False), ("tcp", True), ("tcp6", True)):
+        try:
+            with open(os.path.join(mapa, ime), encoding="ascii", errors="replace") as f:
+                vrstice = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        prebrano = True
+        for v in vrstice:
+            d = v.split()
+            if len(d) < 8 or ":" not in d[1]:
+                continue
+            naslov_hex, _, vrata_hex = d[1].rpartition(":")
+            try:
+                if int(vrata_hex, 16) != vrata:
+                    continue
+                if samo_poslusajoce and d[3].upper() != "0A":     # TCP_LISTEN
+                    continue
+                uid = int(d[7])
+            except ValueError:
+                continue
+            if _naslov_iz_proc(naslov_hex) in _SPREJMEJO_LOOPBACK:
+                izid.add(uid)
+    return izid if prebrano else None
+
+
+def vrata_nasa(vrata: int) -> bool:
+    """Na vratih poslusa samo nas uporabnik (ta ali drug nas proces, npr. Safeer OS ob Safeer Browserju)."""
+    if sys.platform == "win32":
+        return _windows().vrata_nasa(vrata)
+    lastniki = lastniki_vrat(vrata)
+    return bool(lastniki) and lastniki == {os.getuid()}
+
+
+#: Vrata razresevalnikov, ki tecejo v TEM procesu (en proces: Safeer OS, Splet in Safeer Control) - zanje ne
+#: sprasujemo nikogar.
+_AKTIVNA_VRATA: set = set()
+_AKTIVNI = weakref.WeakSet()
+#: (UDP, TCP) vticnici, ki ju je odprl varuh (core/scit_proces.py) - Razresevalnik.zazeni ju uporabi namesto svojih.
+_PODEDOVANE: Optional[Tuple[socket.socket, socket.socket]] = None
+#: Scit v svojem procesu (core/scit_odjemalec.py): ali je nazadnje posiljal nesifrirano - zadnje znano stanje.
+zunanje_nesifrirano: Optional[Callable[[], bool]] = None
+
+
+def uporabi_podedovane(u: socket.socket, t: socket.socket) -> None:
+    """Razresevalniki tega procesa naj poslusajo na vticnicah varuha (ostanejo odprte med ponovnimi zagoni)."""
+    global _PODEDOVANE
+    _PODEDOVANE = (u, t)
+
+
+def nesifrirano_v_procesu() -> bool:
+    """Ali je Scit (v tem procesu ali v svojem, ki ga ta proces vprasa) nazadnje moral imena poslati nesifrirano
+    (Splet to pokaze ob svojem scitu)."""
+    if any(r.vrata and r.naprej is not None and r.sifrirano_naprej() and r.nesifrirano() for r in list(_AKTIVNI)):
+        return True
+    zunanje = zunanje_nesifrirano
+    try:
+        return bool(zunanje is not None and zunanje())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _odgovori_kanarcku(vrata: int, cas: float) -> bool:
+    """Na vratih je res Scit: ime, ki ga Scit vedno zavrne sam (KANAREK_DOH, brez poizvedbe naprej), dobi NXDOMAIN z
+    istim ID."""
+    ident = os.urandom(2)
+    vprasanje = ident + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"".join(
+        bytes([len(d)]) + d.encode() for d in KANAREK_DOH.split(".")) + b"\x00\x00\x01\x00\x01"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.settimeout(cas)
+            u.connect((NASLOV, vrata))
+            u.send(vprasanje)
+            odgovor = u.recv(512)
+    except OSError:
+        return False
+    return odgovor[:2] == ident and len(odgovor) >= 12 and odgovor[3] & 0x0F == 3
+
+
+def tuj_scit(dns: str, nasa_vrata: int) -> bool:
+    """Prvi streznik vmesnika je delujoc razresevalnik Scita na DRUGIH vratih - torej Scit drugega prijavljenega
+    uporabnika. Tak vmesnik je ze varovan; ce bi ga prepisali, bi ga njegova straza prepisala nazaj, in tako v nedogled.
+
+    Samo, ce vrata drzi en sam drug clovek (uid >= 1000, ne nobody) in odgovori kot Scit: proces, ki je vrata zasedel
+    po sesutju Scita (ali sistemski uporabnik), vmesnika ne obdrzi - prevzamemo ga."""
+    if sys.platform == "win32":
+        return _windows().tuj_scit(dns, nasa_vrata)
+    m = re.fullmatch(re.escape(NASLOV) + r":(\d+)", (dns.split() or [""])[0])
+    if not m or int(m.group(1)) == nasa_vrata or int(m.group(1)) not in VRATA:
+        return False
+    vrata = int(m.group(1))
+    if not nekdo_poslusa(vrata):
+        return False
+    lastniki = lastniki_vrat(vrata)
+    if not lastniki or len(lastniki) != 1:
+        return False
+    uid = next(iter(lastniki))
+    return uid != os.getuid() and UID_CLOVEKA <= uid != UID_NOBODY and _odgovori_kanarcku(vrata, 0.3)
+
+
+def je_ostanek(vmesnik: str) -> bool:
+    """Vmesnik je v stanju, ki ga je za sabo pustil Scit: brez streznikov DNS (stari `resolvectl revert`) ali z nasim
+    streznikom na prvem mestu, na katerem nihce vec ne poslusa (sesutje) - ali ga je zasedel proces, ki ni Scit
+    (nas ali drugega prijavljenega uporabnika): tak ne sme dobivati vseh imen racunalnika."""
+    if sys.platform == "win32":
+        return _windows().je_ostanek(vmesnik)
+    deli = dns_vmesnika(vmesnik).split()
+    if not deli:
+        return True
+    m = re.fullmatch(re.escape(NASLOV) + r":(\d+)", deli[0])
+    if not m or int(m.group(1)) not in VRATA:
+        return False
+    vrata = int(m.group(1))
+    if not nekdo_poslusa(vrata):
+        return True
+    return not (vrata_nasa(vrata) or tuj_scit(deli[0], 0))
 
 
 def izprazni_predpomnilnik() -> None:
-    """Windows razresena imena hrani; po spremembi (vklop, izjema, premor) naj vprasa znova."""
-    _powershell("Clear-DnsClientCache", 10.0)
+    """systemd-resolved razresena imena hrani; po spremembi (vklop, izjema, premor) naj vprasa znova."""
+    if sys.platform == "win32":
+        return _windows().izprazni_predpomnilnik()
+    _zazeni(["resolvectl", "flush-caches"], cas=10.0)
 
 
-def skripta_straze_padca(pid: int, vmesniki: Iterable[Tuple[str, Iterable[str]]]) -> str:
-    """PowerShell, ki caka na konec procesa `pid` in vmesnikom, na katerih je se Scit, vrne DNS (_ukaz_povrni)."""
-    deli = ["$ErrorActionPreference = 'SilentlyContinue'", "$p = Get-Process -Id %d" % int(pid),
-            "if ($p) { $p.WaitForExit() }"]
-    for ime, staticni in list(vmesniki)[:NAJVEC_VMESNIKOV]:
-        if not veljavno_ime_vmesnika(ime):
-            continue
-        deli.append("if (@((Get-DnsClientServerAddress -InterfaceAlias %s -AddressFamily IPv4).ServerAddresses) "
-                    "-contains %s) { %s }" % (ps_niz(ime), ps_niz(NASLOV),
-                                              _ukaz_povrni(ime, staticni).replace(" -ErrorAction Stop", "")))
-    if len(deli) > 3:
-        deli.append("Clear-DnsClientCache")      # samo, ce je kaj vrnila (brez vmesnikov se ne dotakne nicesar)
-    return "\n".join(deli)
+def trenutni_streznik(vmesnik: str) -> str:
+    """Streznik, ki ga systemd-resolved za ta vmesnik trenutno uporablja (»Current DNS Server«)."""
+    if sys.platform == "win32":
+        return _windows().trenutni_streznik(vmesnik)
+    koda, izpis = _zazeni(["resolvectl", "status", vmesnik])
+    if koda != 0:
+        return ""
+    m = re.search(r"Current DNS Server:\s*(\S+)", izpis)
+    return m.group(1) if m else ""
 
 
-def zazeni_strazo_padca(pid: int, vmesniki: Iterable[Tuple[str, Iterable[str]]]) -> Optional[subprocess.Popen]:
-    """Straza ob padcu: locen skrit proces. Ob rednem izklopu ga Scit sam ustavi (po PID, ki ga hrani Popen)."""
-    if sys.platform != "win32":
-        return None
-    kodirano = base64.b64encode(skripta_straze_padca(pid, vmesniki).encode("utf-16-le")).decode("ascii")
+#: Dejanje starega sirokega pravila (samo za prepoznavo; dovoljenje zanj ne velja vec).
+AKCIJA_DNS = "org.freedesktop.resolve1.set-dns-servers"
+#: Root pomocnik v paketu .deb (tedenski pregled 4. 11. 2026, S15): prejsnje pravilo (PRAVILO) je VSAKEMU programu
+#: skrbnika dovolilo poljuben DNS brez gesla. Pomocnik sprejme samo fiksna dejanja in naslov 127.0.0.1 na vratih Scita;
+#: streznike usmerjevalnika in domene prebere sam iz NetworkManagerja. Pravilo zanj dovoli samo AKCIJA_POMOCNIKA.
+POMOCNIK = "/usr/lib/safeer-os/scit-dns"
+AKCIJA_POMOCNIKA = "si.safeer.os.scit"
+#: Flatpak in AppImage (pregled 4. 11. 2026): sirokega pravila za resolve1 NE namescamo vec. Ob prvem vklopu Scita
+#: (geslo enkrat) isti pomocnik gre na gostitelja v POMOCNIK_GOSTITELJA; tam ni .policy, zato ga pravilo dovoli kot
+#: pkexec TEGA programa (packaging/scit-dns, PRAVILO_GOSTITELJA). Vsebina gre rootu po standardnem vhodu, root preveri
+#: SHA-256 SVOJE kopije proti SHA_POMOCNIKA (vgrajena v paket; tests/test_scit_pomocnik.py jo primerja z datoteko).
+POMOCNIK_GOSTITELJA = "/usr/local/lib/safeer-os/scit-dns"
+SHA_POMOCNIKA = "01225919da27251f40ef3acf2c2d61a5b3201e0abf7cb6743ee35669f08cc919"
+#: Pomocnik v tovoru (packaging/install_os_payload.sh: <lib>/packaging/scit-dns; v repozitoriju packaging/scit-dns).
+VIR_POMOCNIKA = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "packaging", "scit-dns")
+AKCIJA_PKEXEC = "org.freedesktop.policykit.exec"
+#: Kar root naredi ob namestitvi na gostitelja ($1 = SHA-256). Samo navadna vsebina z vhoda (najvec 256 KiB) v rootovo
+#: zacasno mapo, preverba vsote KOPIJE, mapa cilja rootova 0755, zamenjava atomsko (mv), nato pomocnik sam namesti
+#: svoje ozko pravilo in odstrani staro siroko (scit-dns dovoli).
+NAMESTI_POMOCNIKA_KOT_ROOT = r"""set -eu
+umask 022
+d="$(mktemp -d)"
+trap 'rm -rf "$d"' EXIT
+head -c 262144 > "$d/scit-dns"
+printf '%s  %s\n' "$1" "$d/scit-dns" | sha256sum -c --quiet - || { echo "SHA-256 se ne ujema" >&2; exit 3; }
+cilj=/usr/local/lib/safeer-os
+install -d -m 755 -o root -g root "$cilj"
+[ ! -L "$cilj" ] && [ "$(stat -c '%u %a' "$cilj")" = "0 755" ] || { echo "mapa $cilj ni rootova" >&2; exit 4; }
+install -m 755 -o root -g root "$d/scit-dns" "$cilj/.scit-dns.novo"
+mv -f "$cilj/.scit-dns.novo" "$cilj/scit-dns"
+exec "$cilj/scit-dns" dovoli
+"""
+#: Izhodna koda pomocnika: Scit usmerjen, rezerve ni (packaging/scit-dns usmeri).
+KODA_BREZ_REZERVE = 4
+#: Napaka usmeri(), ko Scit dela, rezerve pa ni (besedilo scitNapaka_brez_rezerve).
+BREZ_REZERVE = "brez_rezerve"
+
+
+def v_flatpaku() -> bool:
+    """Safeer OS tece v peskovniku Flatpak: sistemska orodja klice na gostitelju (packaging/flatpak_host_wrappers.sh)."""
+    return bool(os.environ.get("FLATPAK_ID")) or os.path.exists("/.flatpak-info")
+
+
+def _predniki(pot: str) -> List[str]:
+    """Vse mape nad `pot` do korena (/usr/local/lib/safeer-os, /usr/local/lib, /usr/local, /usr, /)."""
+    izid: List[str] = []
+    p = os.path.dirname(pot)
+    while True:
+        izid.append(p)
+        visje = os.path.dirname(p)
+        if visje == p:
+            return izid
+        p = visje
+
+
+def _varen_vnos(uid: int, nacin: int, mapa: bool) -> bool:
+    """Rootov, brez pisanja za skupino in druge, ne simbolna povezava; mapa je mapa, program navadna datoteka."""
+    if uid != 0 or nacin & 0o022 or _stat.S_ISLNK(nacin):
+        return False
+    return _stat.S_ISDIR(nacin) if mapa else _stat.S_ISREG(nacin)
+
+
+def _rootov(pot: str, mapa: bool = False) -> bool:
     try:
-        return subprocess.Popen([_sistemski(*POWERSHELL), "-NoProfile", "-NonInteractive", "-EncodedCommand", kodirano],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                close_fds=True, creationflags=_BREZ_OKNA)
-    except Exception as e:  # noqa: BLE001
-        print("[SafeerOS] scit: straza ob padcu:", type(e).__name__, e)
-        return None
+        st = os.lstat(pot)          # povezave ne sledimo: njen cilj bi lahko bil uporabnikov
+    except OSError:
+        return False
+    return _varen_vnos(st.st_uid, st.st_mode, mapa) and (mapa or os.access(pot, os.X_OK))
 
 
-# ---------------------------------------------------------------------- Windows: streznik naprej (DoH ali svoj)
-#: Isti naslovi kot core/doh_proxy.DOH_PROVIDERS v Safeer-linux (doh_proxy na Windows potrebuje libsoup in tu ne tece).
-DOH_NAPREJ = {
-    "cloudflare": "https://1.1.1.1/dns-query",
-    "quad9": "https://dns.quad9.net/dns-query",
-    "google": "https://dns.google/dns-query",
-    "adguard": "https://dns.adguard-dns.com/dns-query",
-    "opendns": "https://doh.opendns.com/dns-query",
-}
-NAJVEC_ODGOVORA = 65535
+def _rootova_pot(pot: str) -> bool:
+    """Program in VSI predniki do / so rootovi in nespremenljivi za druge (pregled 4. 11. 2026, NIZKA): prej sta se
+    preverjala samo datoteka in njena mapa - kdor sme pisati v /usr/local (npr. skupina staff), bi mapo zamenjal."""
+    return _rootov(pot) and all(_rootov(p, mapa=True) for p in _predniki(pot))
 
 
-class _BrezPreusmeritev(urllib.request.HTTPRedirectHandler):
-    """DoH ne sledi preusmeritvam: poizvedba gre samo na streznik, ki ga je izbral uporabnik."""
+#: Stanje pomocnika na gostitelju: »ok« (nas, varen), »star« (datoteka je, a ni nasa razlicica ali je ne smemo zagnati
+#: kot root - nova namestitev jo zamenja), »nevaren« (mapa nad njim ni rootova: namestitev tega ne popravi), »ni«.
+_gostitelj_pomocnik: Optional[Tuple[float, str]] = None
+#: Kako dolgo velja preverba pomocnika na gostitelju (s): v Flatpaku je to podproces na gostitelju.
+POMOCNIK_GOSTITELJA_S = 30.0
+#: Lupina na gostitelju (Flatpak): stat brez sledenja povezavam za program in vse prednike, nato vsota. Koda 7 = ni.
+_PREVERI_GOSTITELJA = '[ -e "$1" ] || [ -L "$1" ] || exit 7; stat -c "%u %f" -- "$@" && sha256sum -- "$1"'
 
-    def redirect_request(self, *argumenti, **kljucni):  # noqa: D401
-        return None
+
+def _stanje_gostitelja() -> str:
+    global _gostitelj_pomocnik
+    zdaj = time.monotonic()
+    if _gostitelj_pomocnik is not None and zdaj - _gostitelj_pomocnik[0] < POMOCNIK_GOSTITELJA_S:
+        return _gostitelj_pomocnik[1]
+    predniki = _predniki(POMOCNIK_GOSTITELJA)
+    stanje = "ni"
+    if v_flatpaku():
+        koda, izpis = _zazeni(["flatpak-spawn", "--host", "/bin/sh", "-c", _PREVERI_GOSTITELJA, "safeer-scit",
+                               POMOCNIK_GOSTITELJA] + predniki, cas=10.0)
+        vrstice = [v.split() for v in izpis.splitlines()] if koda == 0 else []
+        if koda == 0 and len(vrstice) == len(predniki) + 2:
+            try:
+                vnosi = [(int(v[0]), int(v[1], 16)) for v in vrstice[:-1]]
+            except (ValueError, IndexError):
+                vnosi = []
+            if len(vnosi) != len(predniki) + 1 or not all(_varen_vnos(u, n, True) for u, n in vnosi[1:]):
+                stanje = "nevaren"
+            elif _varen_vnos(vnosi[0][0], vnosi[0][1], False) and vrstice[-1][:1] == [SHA_POMOCNIKA]:
+                stanje = "ok"
+            else:
+                stanje = "star"
+        elif koda != 7:
+            stanje = "nevaren" if koda == 0 else "ni"
+    elif os.path.lexists(POMOCNIK_GOSTITELJA):
+        if not all(_rootov(p, mapa=True) for p in predniki):
+            stanje = "nevaren"
+        else:
+            stanje = "star"
+            if _rootov(POMOCNIK_GOSTITELJA):
+                try:
+                    with open(POMOCNIK_GOSTITELJA, "rb") as f:
+                        vsebina = f.read(262145)
+                    if hashlib.sha256(vsebina).hexdigest() == SHA_POMOCNIKA:
+                        stanje = "ok"
+                except OSError:
+                    pass
+    _gostitelj_pomocnik = (zdaj, stanje)
+    return stanje
 
 
-_ODPIRAC = urllib.request.build_opener(_BrezPreusmeritev, urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+def _pomocnik_gostitelja() -> bool:
+    """Ali je na gostitelju NAS pomocnik (rootov, vsi predniki rootovi, vsebina = SHA_POMOCNIKA). Starejsa razlicica
+    ne velja: Scit ponudi posodobitev (Scit.posodobi_dovoljenje, geslo enkrat)."""
+    return _stanje_gostitelja() == "ok"
 
 
-def doh_paket(url: str, paket: bytes, cas: float) -> Optional[bytes]:
-    """Poizvedba prek DoH (RFC 8484, POST, ID 0); odgovor z izvirnim ID ali None (ni odgovora, SERVFAIL)."""
-    if len(paket) < 12 or not str(url).lower().startswith("https://"):
-        return None
-    z = urllib.request.Request(url, data=b"\x00\x00" + paket[2:], method="POST",
-                               headers={"Content-Type": "application/dns-message", "Accept": "application/dns-message",
-                                        "User-Agent": "Safeer"})
+def pot_pomocnika() -> Optional[str]:
+    """Pot root pomocnika: paket .deb, sicer (Flatpak, AppImage) pomocnik na gostitelju; None, ce ga ni."""
+    if not v_flatpaku() and _rootova_pot(POMOCNIK):
+        return POMOCNIK
+    return POMOCNIK_GOSTITELJA if _pomocnik_gostitelja() else None
+
+
+def pomocnik() -> bool:
+    """Ali DNS nastavlja root pomocnik. Pomocnik mora biti rootov in nespremenljiv za druge - sicer ga ne zaganjamo kot
+    root. Brez njega Scit DNS ne nastavlja (pregled 4. 11. 2026: sirokega pravila za resolve1 ni vec).
+
+    Preostalo tveganje (posteno, neodvisni pregled 4. 11. 2026): ozko pravilo dovoli pomocnika VSAKEMU programu
+    skrbnikove seje, ne samo Scitu - polkit ju ne loci. Pomocnik zahteva, da na 127.0.0.1:<vrata> (5354-5357) poslusa
+    proces ISTEGA uporabnika; program tega uporabnika, ki vrata zasede (npr. ko Scit ne tece), lahko DNS racunalnika
+    preusmeri nase. Poljubnega zunanjega streznika ne more nastaviti (samo 127.0.0.1 in strezniki NetworkManagerja),
+    imena pa vidi. Pred programom, ki ze tece kot ta uporabnik, Scit racunalnika ne varuje."""
+    return pot_pomocnika() is not None
+
+
+def _pomocnik_koda(*argumenti: str, cas: float = 60.0) -> int:
+    """Pomocnik kot root: pkexec in pomocnik z absolutno potjo (core/root_ukaz.py), argumenti samo fiksna dejanja."""
+    pot = pot_pomocnika()
+    if pot is None:
+        return 127
+    return _zazeni(root_ukaz.ukaz(pot, *argumenti), cas=cas)[0]
+
+
+def _pomocnik(*argumenti: str, cas: float = 60.0) -> bool:
+    return _pomocnik_koda(*argumenti, cas=cas) == 0
+
+
+def pravilo_namesceno() -> bool:
+    """Ali smemo nastaviti DNS brez gesla. Mape /etc/polkit-1/rules.d uporabnik ne more brati (0750
+    root:polkitd), zato pravila ne iscemo po datoteki, ampak polkit vprasamo naravnost (pkcheck brez
+    interakcije: 0 = dovoljeno, sicer bi zahteval geslo). Staro siroko pravilo za resolve1 ne velja vec."""
+    if sys.platform == "win32":
+        return _windows().pravilo_namesceno()
+    pot = pot_pomocnika()
+    if pot is None:
+        return False
+    if pot == POMOCNIK:
+        if shutil.which("pkcheck") is None:
+            return False
+        return _zazeni(["pkcheck", "--action-id", AKCIJA_POMOCNIKA, "--process", str(os.getpid())], cas=10.0)[0] == 0
+    # Pomocnik na gostitelju: pkexec tega programa (detail »program«, kot ga pkexec poda pravilu).
+    if v_flatpaku():
+        # V peskovniku pkcheck ne obstaja, nas PID pa gostitelju nic ne pomeni: polkit vprasamo na gostitelju, za
+        # lupino, ki jo tam - v isti seji - zazene flatpak-spawn (exec: pkcheck dobi njen PID).
+        return _zazeni(["flatpak-spawn", "--host", "/bin/sh", "-c",
+                        'exec pkcheck --action-id "$0" --detail program "$1" --process $$', AKCIJA_PKEXEC, pot],
+                       cas=10.0)[0] == 0
+    if shutil.which("pkcheck") is None:
+        return False
+    return _zazeni(["pkcheck", "--action-id", AKCIJA_PKEXEC, "--detail", "program", pot,
+                    "--process", str(os.getpid())], cas=10.0)[0] == 0
+
+
+_siroko: Optional[Tuple[float, bool]] = None
+
+
+def siroko_pravilo_velja() -> bool:
+    """Ali na tem racunalniku se velja staro siroko pravilo (PRAVILO: vsak program skrbnika sme brez gesla poljuben
+    DNS prek resolve1). Flatpak in AppImage sta ga namescala do 4. 11. 2026; odstrani ga sele pomocnik (`scit-dns
+    dovoli`), ki ga dobi Scit ob ponovnem vklopu. Polkit vprasamo naravnost (pkcheck brez interakcije: 0 = dovoljeno
+    brez gesla), ker mape pravil uporabnik ne more brati. Samo, ce nasega pomocnika ni - ta staro pravilo ze odstrani
+    (.deb: postinst ga prepise z ozkim)."""
+    global _siroko
+    if pot_pomocnika() is not None:
+        return False
+    zdaj = time.monotonic()
+    if _siroko is not None and zdaj - _siroko[0] < POMOCNIK_GOSTITELJA_S:
+        return _siroko[1]
+    if v_flatpaku():
+        koda = _zazeni(["flatpak-spawn", "--host", "/bin/sh", "-c", 'exec pkcheck --action-id "$0" --process $$',
+                        AKCIJA_DNS], cas=10.0)[0]
+    elif shutil.which("pkcheck") is None:
+        koda = 1
+    else:
+        koda = _zazeni(["pkcheck", "--action-id", AKCIJA_DNS, "--process", str(os.getpid())], cas=10.0)[0]
+    _siroko = (zdaj, koda == 0)
+    return koda == 0
+
+
+def dovoljenje_za_posodobitev() -> str:
+    """Kaj Scit ponudi posodobiti (geslo enkrat, Scit.posodobi_dovoljenje): »siroko« = staro siroko pravilo se velja,
+    »pomocnik« = pomocnik na gostitelju je star (druga SHA_POMOCNIKA); »« = nic. Oboje resi namestitev pomocnika."""
+    if sys.platform == "win32":
+        return _windows().dovoljenje_za_posodobitev()
+    if siroko_pravilo_velja():
+        return "siroko"
+    if pot_pomocnika() is None and _stanje_gostitelja() == "star":
+        return "pomocnik"
+    return ""
+
+
+def _vsebina_pomocnika() -> Optional[str]:
+    """Pomocnik iz tovora, samo ce se ujema s SHA_POMOCNIKA (sicer je paket pokvarjen - nic ne namescamo)."""
     try:
-        with _ODPIRAC.open(z, timeout=cas) as o:  # noqa: S310 - samo https (preverjeno zgoraj)
-            if o.status != 200 or o.headers.get_content_type() != "application/dns-message":
-                return None
-            data = o.read(NAJVEC_ODGOVORA + 1)
-    except (OSError, ValueError, http.client.HTTPException):
+        with open(VIR_POMOCNIKA, "rb") as f:
+            vsebina = f.read(262145)
+    except OSError:
         return None
-    if len(data) < 12 or len(data) > NAJVEC_ODGOVORA or data[3] & 0x0F == 2:
+    if hashlib.sha256(vsebina).hexdigest() != SHA_POMOCNIKA:
         return None
-    return paket[:2] + data[2:]
-
-
-def _naslov_in_vrata(vrednost: str) -> Tuple[str, int]:
-    if vrednost.startswith("["):
-        naslov, _, vrata = vrednost[1:].partition("]:")
-        return naslov, int(vrata or 53)
-    if vrednost.count(":") == 1:
-        naslov, vrata = vrednost.split(":")
-        return naslov, int(vrata)
-    return vrednost, 53
-
-
-def navaden_paket(streznik: str, vrata: int, paket: bytes, cas: float) -> Optional[bytes]:
-    """Navadna poizvedba (UDP, prirezan odgovor prek TCP) z nakljucnim ID na uporabnikov streznik (npr. Pi-hole)."""
-    if len(paket) < 12:
-        return None
-    ident = os.urandom(2)
-    vprasanje = ident + paket[2:]
-    druzina = socket.AF_INET6 if ":" in streznik else socket.AF_INET
     try:
-        with socket.socket(druzina, socket.SOCK_DGRAM) as s:
-            s.settimeout(cas)
-            s.connect((streznik, vrata))
-            s.send(vprasanje)
-            konec = time.monotonic() + cas
-            while True:
-                s.settimeout(max(0.05, konec - time.monotonic()))
-                odgovor = s.recv(4096)
-                if odgovor[:2] == ident and len(odgovor) >= 12:
-                    break
-        if odgovor[2] & 0x02:
-            with socket.create_connection((streznik, vrata), timeout=cas) as s:
-                s.sendall(struct.pack("!H", len(vprasanje)) + vprasanje)
-                n = struct.unpack("!H", Razresevalnik._preberi(s, 2))[0]
-                odgovor = Razresevalnik._preberi(s, n)
-                if odgovor[:2] != ident:
-                    return None
-    except (OSError, struct.error):
+        return vsebina.decode("utf-8")
+    except UnicodeDecodeError:
         return None
-    if len(odgovor) < 12 or odgovor[3] & 0x0F == 2:
-        return None
-    return paket[:2] + odgovor[2:]
 
 
-def razcleni_po_meri(besedilo: str) -> Tuple[str, str]:
-    """Streznik naprej po meri (kot doh_proxy.razcleni_po_meri v Safeer-linux): ("doh", "https://..."), ("ip", "naslov"
-    ali "naslov:vrata" / "[v6]:vrata") ali ("", kljuc napake). Gol ime streznika postane https://ime/dns-query.
-    Lokalni naslovi (Pi-hole, usmerjevalnik) so dovoljeni; povezavno-lokalni, vecvrocni in nedolocen ne."""
-    t = str(besedilo or "").strip()
-    if not t or len(t) > 300 or any(c.isspace() for c in t):
-        return "", "doh_po_meri_prazno" if not t else "doh_po_meri_oblika"
-    if t.lower().startswith("http://"):
-        return "", "doh_po_meri_https"
-    if t.lower().startswith("https://"):
-        try:
-            p = urllib.parse.urlsplit(t)
-            p.port
-        except ValueError:
-            return "", "doh_po_meri_oblika"
-        if not p.hostname or p.username or p.password:
-            return "", "doh_po_meri_oblika"
-        return "doh", urllib.parse.urlunsplit(("https", p.netloc, p.path or "/dns-query", p.query, ""))
-    naslov, vrata = t, ""
-    if t.startswith("[") and "]" in t:
-        naslov, _, ostalo = t[1:].partition("]")
-        if ostalo:
-            if not ostalo.startswith(":"):
-                return "", "doh_po_meri_oblika"
-            vrata = ostalo[1:]
-    elif t.count(":") == 1:
-        naslov, vrata = t.split(":", 1)
-    try:
-        ip = ipaddress.ip_address(naslov)
-    except ValueError:
-        if "/" in t or ":" in t or not cista_domena(t):
-            return "", "doh_po_meri_oblika"
-        return "doh", "https://%s/dns-query" % t.lower()
-    if vrata and not (vrata.isdigit() and 0 < int(vrata) <= 65535):
-        return "", "doh_po_meri_oblika"
-    if ip.is_link_local or ip.is_multicast or ip.is_unspecified or (ip.is_reserved and not ip.is_loopback):
-        return "", "doh_po_meri_naslov"
-    if not vrata:
-        return "ip", str(ip)
-    return "ip", ("[%s]:%s" % (ip, vrata)) if ip.version == 6 else "%s:%s" % (ip, vrata)
+def namesti_pravilo() -> bool:
+    """Ob vklopu Scita, z geslom (pkexec), enkrat: dovoljenje, da Scit nastavlja DNS brez gesla.
+    .deb: pomocnik namesti svoje ozko pravilo (`scit-dns dovoli`, vsebina je v njem): od nas ne dobi nicesar.
+    Flatpak in AppImage: isti pomocnik gre na gostitelja (NAMESTI_POMOCNIKA_KOT_ROOT) in namesti svoje ozko pravilo;
+    sirokega pravila za resolve1 ne namescamo vec (pregled 4. 11. 2026).
+
+    Kaj vsota SHA-256 dokazuje: da root namesti natanko pomocnika iz tega paketa (celovitost prenosa od nas do roota,
+    mimo uporabnikovih datotek). Izvora NE dokazuje - vsota je vgrajena v isti paket; izvor jamci podpis paketa
+    (Flatpak, AppImage, .deb), ne ta preverba."""
+    if sys.platform == "win32":
+        return _windows().namesti_pravilo()
+    global _gostitelj_pomocnik, _siroko
+    pot = pot_pomocnika()
+    if pot is not None:
+        return pravilo_namesceno() or _pomocnik("dovoli", cas=180.0)
+    vsebina = _vsebina_pomocnika()
+    if vsebina is None or not root_ukaz.na_voljo():
+        return False
+    # Vsebina gre rootu po standardnem vhodu, ne iz datoteke uporabnika (AGENTS.md, »Root in datoteke uporabnika«);
+    # vsota je v ukazni vrstici, ki jo polkit pokaze ob geslu. V Flatpaku vhod do gostitelja prenese flatpak-spawn.
+    koda, _ = _zazeni_z_vhodom([root_ukaz.pkexec(), root_ukaz.SH, "-c", NAMESTI_POMOCNIKA_KOT_ROOT,
+                                "safeer-scit", SHA_POMOCNIKA], vsebina, cas=180.0)
+    _gostitelj_pomocnik = _siroko = None
+    return koda == 0
+
+
+def usmeri(vmesnik: str, vrata: int, rezerva: Optional[List[str]] = None) -> str:
+    """DNS vmesnika: nas razresevalnik prvi, strezniki usmerjevalnika za njim kot rezerva. Rezerva je
+    nujna: Docker in podobni bereta /run/systemd/resolve/resolv.conf, kjer resolved nas 127.0.0.1 izpusti
+    (loopback brez vrat) - brez rezerve bi vsebniki ostali brez DNS; in ce Safeer OS nenadoma ugasne, DNS dela
+    naprej. resolved uporablja nas streznik, na rezervo preide sele, ce nas ne odgovori; straza ga vrne nazaj.
+
+    V DVEH korakih: systemd-resolved obdrzi streznik, ki ga trenutno uporablja, ce je ta tudi na novem seznamu.
+    »Nas + usmerjevalnik« v enem koraku bi ga zato pustil pri usmerjevalniku in Scit ne bi dobil nobene poizvedbe.
+    Najprej torej samo nas (prejsnji streznik odpade), sele potem nas z rezervo (nas ostane trenutni).
+
+    Iskalnih domen in privzete poti se ne dotikamo.
+
+    S pomocnikom oba koraka naredi pomocnik; rezervo prebere sam iz NetworkManagerja (isto kot `rezerva`).
+
+    Vrne napako: "" = uspeh, "pravilo" = DNS ni nastavljen, BREZ_REZERVE = Scit je usmerjen, rezerve pa ni (drugi
+    korak je padel). Prej je to vrnilo uspeh in rezerva se je tiho izgubila (pregled 4. 11. 2026)."""
+    if sys.platform == "win32":
+        return _windows().usmeri(vmesnik, vrata, rezerva)
+    if pomocnik():
+        koda = _pomocnik_koda("usmeri", vmesnik, str(int(vrata)))
+        return "" if koda == 0 else BREZ_REZERVE if koda == KODA_BREZ_REZERVE else "pravilo"
+    nas = "%s:%d" % (NASLOV, vrata)
+    if _zazeni(NASTAVI + ["dns", vmesnik, nas], cas=30.0)[0] != 0:
+        return "pravilo"
+    if rezerva and _zazeni(NASTAVI + ["dns", vmesnik, nas] + list(rezerva), cas=30.0)[0] != 0:
+        return BREZ_REZERVE
+    return ""
+
+
+def povrni(vmesnik: str) -> bool:
+    """Vmesniku vrne streznike DNS, ki jih je dolocil NetworkManager.
+
+    Samo `resolvectl revert` NI dovolj: pobrise tudi streznike, ki jih je systemd-resolved dobil od NetworkManagerja,
+    ta pa jih znova poslje sele ob naslednji povezavi - racunalnik bi do takrat ostal brez DNS."""
+    if sys.platform == "win32":
+        return _windows().povrni(vmesnik)
+    if pomocnik():
+        return _pomocnik("povrni", vmesnik)
+    strezniki = upstream_strezniki(vmesnik)
+    if not strezniki:
+        return _zazeni(NASTAVI + ["revert", vmesnik], cas=30.0)[0] == 0
+    ok = _zazeni(NASTAVI + ["dns", vmesnik] + strezniki, cas=30.0)[0] == 0
+    uredi_domene(vmesnik)
+    return ok
 
 
 # ---------------------------------------------------------------------- Scit
@@ -1489,18 +2238,16 @@ class Scit:
     def __init__(self, shramba, mapa: Optional[str] = None) -> None:
         self.shramba = shramba
         self.mapa = mapa or podatkovna_mapa()
+        self._skupni = mapa is None          # obicajna mapa: isti seznami kot brskalnik (en prenos na proces)
         self.seznami: Optional[Seznami] = None
         self.razresevalnik: Optional[Razresevalnik] = None
         self.vmesniki: List[str] = []
-        #: Vmesniki, kjer IPv6 DNS omrezja ostane mimo Scita (IPv6 ni bilo mogoce nastaviti).
-        self.mimo_ipv6: List[str] = []
-        # Neuspela preusmeritev DNS (npr. brez skrbniskih pravic): ne poskusamo vsakih 20 s znova.
-        self._neuspehi: Dict[str, int] = {}
-        self._naslednji_poskus: Dict[str, float] = {}
+        #: Vmesniki, kjer je Scit usmerjen, rezerve (strezniki usmerjevalnika) pa ni bilo mogoce dodati.
+        self.brez_rezerve: set = set()
         self.strezniki: List[str] = []
         self.napaka = ""
         self._straza: Optional[threading.Thread] = None
-        self._straza_padca: Optional[subprocess.Popen] = None
+        self._pregled_takoj = False      # po zastoju procesa (scit_proces.utripaj): straza pregleda DNS ob naslednjem utripu
         self._kljuc = threading.Lock()
         #: Imena, ki jih je uporabnik spustil sam (ime -> velja do, time.time), in konec premora (time.monotonic).
         self._izjeme: Dict[str, float] = self._preberi_izjeme()
@@ -1509,7 +2256,6 @@ class Scit:
     #: Ura za izjeme (preizkusi jo zamenjajo).
     _ura = staticmethod(time.time)
 
-    # >>> SKUPNO Z LINUXOM (Safeer-linux 746f975 core/os_scit.py: metode1) - ne spreminjaj samo tu
     def _preberi_izjeme(self) -> Dict[str, float]:
         """Shranjene izjeme ({"ime", "do"}). Starejsa oblika (samo ime, brez poteka) dobi 30 dni od zdaj in se zapise na
         novo - izjema ne izgine nenadoma, a tudi ne velja vec za vedno (4. 11. 2026)."""
@@ -1541,73 +2287,84 @@ class Scit:
 
     # -- streznik naprej
     def naprej(self) -> Tuple[str, str]:
-        """(izbira, naslov po meri): kam Scit posreduje dovoljena imena. Privzeto Cloudflare prek DoH."""
+        """(izbira, naslov po meri): kam Scit posreduje dovoljena imena. Privzeto krajevni DNS (PRIVZETI_NAPREJ =
+        »router«: strezniki usmerjevalnika iz NetworkManagerja) - nic k tujemu strezniku, dokler uporabnik ne izbere."""
         izbira = str(self.shramba.get("scit_naprej", PRIVZETI_NAPREJ) or PRIVZETI_NAPREJ)
         return (izbira if izbira in IZBIRE_NAPREJ else PRIVZETI_NAPREJ), str(self.shramba.get("scit_naprej_po_meri", "") or "")
-    # <<< SKUPNO Z LINUXOM (metode1)
 
     def nastavi_naprej(self, izbira, po_meri="") -> dict:
         """Uporabnik izbere streznik naprej. Naslov po meri (DoH ali IP, tudi Pi-hole) se preveri samo po obliki."""
         izbira = str(izbira or "")
         po_meri = str(po_meri or "").strip()
-        self.napaka = ""
+        # Napaka oblike gre samo v odgovor. self.napaka je stanje Scita (pravilo, BREZ_REZERVE, ni_omrezja), ki ga
+        # nastavi _uporabi: prej ga je ta klic pobrisal ali prepisal z »naprej«, ki je nato obvisel pod stikalom
+        # (pregled 4. 11. 2026, isto kot Windows 76e8491).
         if izbira not in IZBIRE_NAPREJ:
-            self.napaka = "naprej"
-            return self.stanje()
+            return dict(self.stanje(), napaka="naprej")
         if izbira == "custom":
+            from core.doh_proxy import razcleni_po_meri
             vrsta, vrednost = razcleni_po_meri(po_meri)
             if vrsta == "ip" and je_zanka_naprej(vrednost):
-                self.napaka = "naprej_zanka"       # Scit ne sme posredovati sam sebi
-                return self.stanje()
+                # Scit ne sme posredovati sam sebi (ne prek resolved, ne prek Spleta)
+                return dict(self.stanje(), napaka="naprej_zanka")
             if not vrsta:
-                self.napaka = "naprej"
-                return self.stanje()
+                return dict(self.stanje(), napaka="naprej")
             self.shramba.set("scit_naprej_po_meri", po_meri)
         self.shramba.set("scit_naprej", izbira)
         self._zagonska_imena = None
         self._osvezi_predpomnilnik()
+        try:
+            import sys
+            doh = sys.modules.get("core.doh_proxy")
+            if doh is not None:
+                doh.osvezi_naprej()           # isti streznik naprej takoj tudi v Spletu (en vir nastavitve)
+        except Exception:  # noqa: BLE001
+            pass
         return self.stanje()
 
     def _naprej(self, paket: bytes) -> Optional[bytes]:
-        """Streznik naprej po izbiri uporabnika; None = krajevni DNS (izbira »router« ali DoH ne odgovori)."""
         izbira, po_meri = self.naprej()
         if izbira == "router":
             return None
+        try:
+            from core.doh_proxy import posreduj_paket, razcleni_po_meri
+        except Exception:  # noqa: BLE001 - brez libsoup: usmerjevalnik
+            return None
         if izbira == "custom":
             vrsta, vrednost = razcleni_po_meri(po_meri)
-            if vrsta == "ip":
-                if je_zanka_naprej(vrednost):
-                    return None        # stara nastavitev iz casa pred varovalom: krajevni DNS namesto zanke
-                streznik, vrata = _naslov_in_vrata(vrednost)
-                return navaden_paket(streznik, vrata, paket, CAS_UPSTREAM)
-            return doh_paket(vrednost, paket, CAS_UPSTREAM) if vrsta == "doh" else None
-        url = DOH_NAPREJ.get(izbira)
-        return doh_paket(url, paket, CAS_UPSTREAM) if url else None
+            if vrsta == "ip" and je_zanka_naprej(vrednost):
+                return None        # stara nastavitev iz casa pred varovalom: usmerjevalnik namesto zanke
+        return posreduj_paket(izbira, po_meri, paket, CAS_UPSTREAM)
 
     _zagonska_imena: Optional[Tuple[Tuple[str, str], frozenset]] = None
 
     def _zagonsko(self, ime: str) -> bool:
-        """Ime streznika DoH naprej: knjiznica TLS ga razresi prek sistemskega DNS - torej prek Scita; poslano naprej
-        prek DoH bi bilo zanka. Gre naravnost krajevnemu DNS (ime streznika ni skrivnost). Strezniki z IP ga nimajo."""
+        """Ime streznika DoH naprej (glej Razresevalnik.zagonsko). Strezniki z naslovom IP (Cloudflare) imena nimajo."""
         nastavitev = self.naprej()
         shranjeno = self._zagonska_imena
         if shranjeno is None or shranjeno[0] != nastavitev:
-            izbira, po_meri = nastavitev
-            url = DOH_NAPREJ.get(izbira, "")
-            if izbira == "custom":
-                vrsta, vrednost = razcleni_po_meri(po_meri)
-                url = vrednost if vrsta == "doh" else ""
             imena: set = set()
-            gostitelj = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".") if url else ""
             try:
-                ipaddress.ip_address(gostitelj)
-            except ValueError:
-                if gostitelj:
-                    imena.add(gostitelj)
+                import urllib.parse
+                from core.doh_proxy import DOH_PROVIDERS, razcleni_po_meri
+                izbira, po_meri = nastavitev
+                url = ""
+                if izbira in DOH_PROVIDERS:
+                    url = DOH_PROVIDERS[izbira]["url"]
+                elif izbira == "custom":
+                    vrsta, vrednost = razcleni_po_meri(po_meri)
+                    url = vrednost if vrsta == "doh" else ""
+                gostitelj = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".") if url else ""
+                try:
+                    ipaddress.ip_address(gostitelj)
+                except ValueError:
+                    if gostitelj:
+                        imena.add(gostitelj)
+            except Exception:  # noqa: BLE001 - brez libsoup ni DoH naprej, ni zagonskih imen
+                pass
             shranjeno = self._zagonska_imena = (nastavitev, frozenset(imena))
         return ime in shranjeno[1]
 
-    # >>> SKUPNO Z LINUXOM (Safeer-linux 746f975 core/os_scit.py: metode2) - ne spreminjaj samo tu
     def _kategorija(self, ime: str) -> Optional[str]:
         """Kar razresevalnik vprasa za vsako ime. Uporabnikove izjeme (natanko to ime, 30 dni) in premor spustijo samo
         oglase in sledilce (to je tisto, zaradi cesar kaksna stran ne dela) - nevarne strani ostanejo blokirane."""
@@ -1682,6 +2439,18 @@ class Scit:
             self._premor_do = 0.0
             self._osvezi_predpomnilnik()
 
+    def _osvezi_predpomnilnik(self) -> None:
+        r = self.razresevalnik
+        if r is not None and r.vrata:
+            izprazni_predpomnilnik()
+            # Ce je resolved medtem presel na rezervo (nas razresevalnik mu ni odgovoril pravocasno), naj uporabnikova
+            # izbira (»Blokiraj spet«, konec premora) velja takoj, ne sele ob naslednjem utripu straze (do UTRIP_S).
+            try:
+                with self._kljuc:
+                    self._uporabi()
+            except Exception as e:  # noqa: BLE001 - straza poskusi znova
+                print("[Scit] ponovna nastavitev DNS po spremembi ni uspela:", e, flush=True)
+
     def premor_se(self) -> int:
         """Koliko sekund premora je se ostalo (0 = Scit blokira)."""
         ostane = self._premor_do - time.monotonic() if self._premor_do else 0.0
@@ -1690,81 +2459,253 @@ class Scit:
     @property
     def vklopljen(self) -> bool:
         return bool(self.shramba.get("scit", False))
-    # <<< SKUPNO Z LINUXOM (metode2)
 
-    def _osvezi_predpomnilnik(self) -> None:
-        """Po spremembi (izjema, premor, streznik naprej) Windows pozabi razresena imena. V ozadju: klic PowerShell
-        traja okoli sekunde, vmesnik ne sme cakati."""
-        r = self.razresevalnik
-        if r is not None and r.vrata:
-            threading.Thread(target=izprazni_predpomnilnik, name="safeer-scit-predpomnilnik", daemon=True).start()
+    # -- Twitch brez oglasov (core/twitch_hls.py): velja za Medijski center, tudi ce DNS-filtra ni mogoce vklopiti
+    def twitch_brez_oglasov(self) -> bool:
+        """Lastnik 17. 10. 2026: Scit izloca oglase, ki jih Twitch vstavi v prenos; privzeto vklopljeno."""
+        return self.shramba.get("scit_twitch_oglasi", True) is not False
+
+    def nastavi_kljuc_abusech(self, vnos: str) -> dict:
+        """Lastnik 9. 11. 2026: uporabnik vpise svoj kljuc abuse.ch; preveri se pri abuse.ch, sele nato se shrani."""
+        kljuc = ocisti_kljuc(vnos or "")
+        izid = preveri_kljuc(kljuc)
+        if izid == "velja":
+            try:
+                from core.sporocila import skrivnosti
+                if not skrivnosti.shrani(SKRIVNOST_ABUSECH, kljuc):
+                    izid = "ni_shranjeno"
+            except Exception:  # noqa: BLE001
+                izid = "ni_shranjeno"
+        if izid == "velja":
+            self._ima_kljuc = True
+            seznami = self.seznami
+            if seznami is not None:
+                threading.Thread(target=seznami.osvezi, name="safeer-scit-kljuc", daemon=True).start()
+        s = self.stanje()
+        s["kljucIzid"] = izid
+        return s
+
+    def dodaj_po_meri(self, url: str) -> dict:
+        """Lastnik 9. 11. 2026: filter po meri (kot AdGuard); seznam se pred dodajanjem prenese in preveri."""
+        seznami = self.seznami if self.seznami is not None else skupni_seznami(zazeni=False)
+        izid = seznami.dodaj_po_meri(url)
+        s = self.stanje()
+        s["poMeriIzid"] = izid
+        return s
+
+    def nastavi_po_meri(self, ident: str, vklop: Optional[bool]) -> dict:
+        seznami = self.seznami if self.seznami is not None else skupni_seznami(zazeni=False)
+        seznami.nastavi_po_meri(str(ident), vklop)
+        return self.stanje()
+
+    def odstrani_kljuc_abusech(self) -> dict:
+        try:
+            from core.sporocila import skrivnosti
+            skrivnosti.pozabi(SKRIVNOST_ABUSECH)
+        except Exception as e:  # noqa: BLE001
+            # Brez kljuca v izpisu: samo vrsta napake (zbirka skrivnosti nedosegljiva).
+            print("[SafeerOS] scit: kljuc abuse.ch ni odstranjen:", type(e).__name__, flush=True)
+        self._ima_kljuc = False
+        return self.stanje()
+
+    #: Ali je kljuc abuse.ch vpisan (zbirka skrivnosti se vprasa enkrat, nato samo ob spremembi - stanje bere pult).
+    _ima_kljuc: Optional[bool] = None
+
+    def ima_kljuc_abusech(self) -> bool:
+        if self._ima_kljuc is None:
+            self._ima_kljuc = abusech_kljuc() is not None
+        return self._ima_kljuc
+
+    def nastavi_twitch(self, vklop: bool) -> dict:
+        self.shramba.set("scit_twitch_oglasi", bool(vklop))
+        return self.stanje()
 
     def mozno(self) -> bool:
-        return True
+        return not razlog_nemoznosti()
+
+    #: Pult (ikona Scita, safeer_os._osvezi_scit_pult) bere stanje vsakih 15 s. razlog_nemoznosti zazene systemctl (v
+    #: Flatpaku se cat na gostitelju prek flatpak-spawn), pravilo_namesceno pkcheck: pult prvega potrebuje redko, drugega
+    #: nikoli. Do 19. 10. 2026 je pult vsakih 15 s klical polno stanje() - 2 do 4 podprocesi na osvezitev.
+    RAZLOG_PULTA_S = 300.0
+    _razlog = None                       # (time.monotonic, razlog_nemoznosti()) zadnje preverbe
+
+    def _preveri_razlog(self) -> str:
+        razlog = razlog_nemoznosti()
+        self._razlog = (time.monotonic(), razlog)
+        return razlog
+
+    #: Kaj Scit ponuja posodobiti (dovoljenje_za_posodobitev): »siroko«, »pomocnik« ali »«. Preveri se ob zagonu, ob
+    #: pregledu straze in v stanje(); pult bere samo zadnjo vrednost (brez podprocesa).
+    _dovoljenje = ""
+    #: Napaka v vmesniku in pultu za posodobitev dovoljenja (besedili scitNapaka_siroko, scitNapaka_pomocnik_star).
+    NAPAKA_DOVOLJENJA = {"siroko": "siroko", "pomocnik": "pomocnik_star"}
+
+    def _preveri_dovoljenje(self) -> str:
+        try:
+            self._dovoljenje = dovoljenje_za_posodobitev()
+        except Exception as e:  # noqa: BLE001 - preverba ne sme ustaviti Scita; zadnja vrednost ostane
+            print("[SafeerOS] scit: dovoljenje:", e, flush=True)
+        return self._dovoljenje
+
+    def _napaka_vmesnika(self) -> str:
+        """Napaka za vmesnik: staro siroko pravilo ali star pomocnik ni tiha - prekrije »pravilo« in praznino."""
+        d = self.NAPAKA_DOVOLJENJA.get(self._dovoljenje, "")
+        return d if d and self.napaka in ("", "pravilo") else self.napaka
+
+    def _stanje_dovoljenja(self) -> dict:
+        d = self._dovoljenje
+        return {"dovoljenje": d, "dovoljenjePonudi": bool(d) and self.shramba.get("scit_dovoljenje_ponujeno") != d,
+                "napaka": self._napaka_vmesnika()}
+
+    def posodobi_dovoljenje(self, da: bool = True) -> dict:
+        """Ponudba ob zagonu Safeer OS (enkrat) ali gumb v oknu Scita: namesti pomocnika (geslo enkrat); ta staro
+        siroko pravilo odstrani, star pomocnik se zamenja. »Ne zdaj« (da=False) ponudbe ne ponovi, opozorilo v oknu
+        Scita in v pultu pa ostane - nikoli tiho (neodvisni pregled 4. 11. 2026, SREDNJA)."""
+        d = self._preveri_dovoljenje()
+        if d:
+            self.shramba.set("scit_dovoljenje_ponujeno", d)
+        if da and d:
+            ok = namesti_pravilo()
+            self._preveri_dovoljenje()
+            if not ok:
+                self.napaka = "pravilo"
+            elif self.vklopljen and self.mozno():
+                self.napaka = ""
+                self._zazeni()
+            elif self.napaka == "pravilo":
+                self.napaka = ""
+        return self.stanje()
+
+    def razlog_svez(self) -> bool:
+        """Ali stanje_pulta() ne bo zagnalo podprocesa (zadnja preverba razloga je mlajsa od RAZLOG_PULTA_S)."""
+        return self._razlog is not None and time.monotonic() - self._razlog[0] < self.RAZLOG_PULTA_S
+
+    def stanje_pulta(self, preveri: bool = True) -> dict:
+        """Kar pult potrebuje za ikono in namig (pladenj_sni.vrsta_scita, opis_scita): vklop, mozno, tece, napaka, premor,
+        blokiranih. Iz pomnilnika tega procesa; razlog nemoznosti najvec vsakih RAZLOG_PULTA_S (polno stanje() ga osvezi).
+        preveri=False (glavna nit): zadnji znani razlog tudi, ce je star - podproces nikoli ne tece na glavni niti."""
+        r = self.razresevalnik
+        razlog = self._razlog[1] if self._razlog is not None and (not preveri or self.razlog_svez()) \
+            else self._preveri_razlog()
+        if not razlog and self.napaka in ("ni_resolved", "lastni_dns"):
+            self.napaka = ""
+        return {"vklop": self.vklopljen, "mozno": not razlog, "razlog": razlog, "tece": bool(r and r.vrata),
+                "blokiranih": r.blokiranih if r else 0, "poizvedb": r.poizvedb if r else 0,
+                "premor": self.premor_se(), "vrata": r.vrata if r else 0, **self._stanje_dovoljenja(),
+                # Splet v Safeer OS (Scit v svojem procesu) oznako »DNS nesifriran« dobi iz tega hitrega stanja.
+                "nesifrirano": bool(r is not None and r.vrata and isinstance(r, Razresevalnik) and r.sifrirano_naprej()
+                                    and r.nesifrirano())}
 
     def stanje(self) -> dict:
-        """Brez podprocesov: vmesnik ga bere vsakih 5 s."""
         r = self.razresevalnik
-        izbira, po_meri = self.naprej()
-        s = {"vklop": self.vklopljen, "mozno": True, "razlog": "", "tece": bool(r and r.vrata), "napaka": self.napaka,
-             "vrata": r.vrata if r else 0, "vmesniki": list(self.vmesniki), "mimoIpv6": list(self.mimo_ipv6),
-             "strezniki": list(self.strezniki), "blokiranih": r.blokiranih if r else 0,
-             "poizvedb": r.poizvedb if r else 0, "zadnje": list(r.zadnje) if r else [], "pravilo": True,
-             "domen": 0, "pravil": 0, "izjeme": list(self._veljavne_izjeme()), "premor": self.premor_se(),
-             "naprej": izbira, "naprejPoMeri": po_meri,
+        razlog = self._preveri_razlog()
+        if not razlog and self.napaka in ("ni_resolved", "lastni_dns", "pihole_ostanek"):
+            self.napaka = ""      # razmere so se medtem spremenile (npr. /etc/resolv.conf spet kaze na resolved)
+        s = {"vklop": self.vklopljen, "mozno": not razlog, "razlog": razlog, "tece": bool(r and r.vrata), "napaka": self.napaka,
+             "vmesniki": list(self.vmesniki), "brezRezerve": sorted(self.brez_rezerve), "strezniki": list(self.strezniki), "blokiranih": r.blokiranih if r else 0,
+             "poizvedb": r.poizvedb if r else 0, "zadnje": list(r.zadnje) if r else [],
+             "pravilo": pravilo_namesceno(), "domen": 0, "pravil": 0,
+             "izjeme": list(self._veljavne_izjeme()), "premor": self.premor_se(),
+             "naprej": self.naprej()[0], "naprejPoMeri": self.naprej()[1],
              # Uporabnik je streznik naprej ze izbral sam (shranjena izbira); sicer ga vmesnik ob vklopu vprasa.
              "naprejIzbran": self.shramba.get("scit_naprej") is not None, "rezerv": getattr(r, "rezerv", 0),
-             "nesifrirano": bool(r is not None and r.vrata and r.sifrirano_naprej() and r.nesifrirano())}
+             # DoH ni odgovoril in imena so sla nesifrirano usmerjevalniku (mirna oznaka v vmesniku, brez okna).
+             "nesifrirano": bool(r is not None and r.vrata and isinstance(r, Razresevalnik) and r.sifrirano_naprej()
+                                 and r.nesifrirano()),
+             "twitchOglasi": self.twitch_brez_oglasov(), "kljucAbusech": self.ima_kljuc_abusech()}
+        self._preveri_dovoljenje()
+        s.update(self._stanje_dovoljenja())
         if self.seznami is not None:
             s.update(self.seznami.stanje())
         return s
 
-    # -- spomin krajevnega DNS (shramba): kaj je imel vmesnik pred Scitom, za posredovanje in povrnitev
-    def _spomin(self) -> Dict[str, dict]:
-        s = self.shramba.get("scit_krajevni_dns", {})
-        return {k: v for k, v in s.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(s, dict) else {}
-
-    def _zapisi_spomin(self, spomin: Dict[str, dict]) -> None:
-        self.shramba.set("scit_krajevni_dns", dict(list(spomin.items())[-NAJVEC_VMESNIKOV * 2:]))
-
-    def _rocni(self, vmesnik: str) -> List[str]:
-        return list((self._spomin().get(vmesnik) or {}).get("staticni") or [])
-
     def zacni_ce_vklopljen(self) -> None:
-        """Ob zagonu Safeer OS: Scit, ki je bil vklopljen, tece naprej; izklopljen pospravi, kar je ostalo po padcu."""
+        """Ob zagonu Safeer OS: Scit, ki je bil vklopljen, tece naprej (brez gesla - pravilo je namesceno). Kadar je
+        izklopljen, samo pospravi, kar je morda ostalo za starejso razlicico ali po sesutju."""
         threading.Thread(target=self._zagon, name="safeer-scit-zagon", daemon=True).start()
 
+    #: Kako pogosto Scit, ki je vklopljen, a trenutno ni mozen, preveri, ali je ovira izginila (systemctl: poceni).
+    CAKAJ_MOZNO_S = 30.0
+    _caka = None
+
+    def _cakaj_mozno(self) -> None:
+        """Lastnik 2. 11. 2026: Scit se mora vklopiti sam, brez terminala. Prej je ob »ni mozno« ob zagonu obstal za
+        vedno; zdaj caka in se vklopi, ko ovira izgine (npr. uporabnik odstrani Pi-hole ali pritisne »Popravi«)."""
+        if self._caka is not None and self._caka.is_alive():
+            return
+
+        def zanka() -> None:
+            while self.vklopljen:
+                razlog = razlog_nemoznosti()
+                if not razlog:
+                    self.napaka = ""
+                    try:
+                        self._zazeni()
+                    except Exception as e:  # noqa: BLE001 - straza ne sme umreti, poskusi ob naslednjem krogu
+                        print("[SafeerOS] scit: zagon po cakanju:", e)
+                    return
+                self.napaka = razlog
+                time.sleep(self.CAKAJ_MOZNO_S)
+        self._caka = threading.Thread(target=zanka, name="safeer-scit-caka", daemon=True)
+        self._caka.start()
+
+    def popravi(self) -> dict:
+        """Gumb »Popravi«: pospravi znan ostanek (Pi-hole), potem Scit nadaljuje sam. Root samo prek root_ukaz s fiksnim ukazom."""
+        if razlog_nemoznosti() == "pihole_ostanek":
+            from core import root_ukaz
+            koda, _ = _zazeni(root_ukaz.ukaz(root_ukaz.SH, "-c", POPRAVI_PIHOLE_UKAZ), cas=180.0)
+            if koda != 0:
+                self.napaka = "pravilo"
+                return self.stanje()
+            self.napaka = razlog_nemoznosti()
+            if not self.napaka and self.vklopljen:
+                self._zazeni()
+        return self.stanje()
+
     def _zagon(self) -> None:
+        # Staro siroko pravilo ali star pomocnik: pult in okno Scita to pokazeta takoj, tudi ce je Scit izklopljen.
+        self._preveri_dovoljenje()
+        # Kjer Scit ne more filtrirati (npr. uporabnik je medtem namestil svoj streznik DNS), se DNS ne dotikamo -
+        # ce ga je uporabnik vklopil, pocakamo, da ovira izgine.
+        if not self.mozno():
+            if self.vklopljen:
+                self._cakaj_mozno()
+            return
         if self.vklopljen:
             self._zazeni()
         else:
             self.pospravi_ostanke()
 
     def pospravi_ostanke(self) -> List[str]:
-        """Vmesnikom, ki jim je Scit pustil samo sebe (padec, ki ga straza ob padcu ni ujela), vrne krajevni DNS.
-        Samo vmesnikom, ki smo jih nastavili mi (spomin), in samo, ce na 127.0.0.1:53 ne odgovori noben Scit."""
-        spomin = self._spomin()
-        if not spomin or _odgovori_kanarcku(VRATA[0], 0.5):
-            return []
+        """Vmesnikom, ki jih je Scit pustil brez delujocega DNS, vrne streznike NetworkManagerja. Samo kadar smemo
+        nastavljati brez gesla (pravilo polkit = Scit je bil na tem racunalniku ze vklopljen)."""
         popravljeni: List[str] = []
-        for v in beri_vmesnike() or []:
-            if v["ime"] in spomin and NASLOV in v["v4"] and povrni(v["ime"], self._rocni(v["ime"])):
-                popravljeni.append(v["ime"])
+        try:
+            for v in vmesniki_povezani():
+                if upstream_strezniki(v) and je_ostanek(v) and pravilo_namesceno() and povrni(v):
+                    popravljeni.append(v)
+        except Exception as e:  # noqa: BLE001
+            print("[SafeerOS] scit: ostanki:", e)
         return popravljeni
 
     def nastavi(self, vklop: bool) -> dict:
         self.napaka = ""
         if vklop:
+            razlog = razlog_nemoznosti()
+            if razlog:
+                self.napaka = razlog
+                if razlog == "pihole_ostanek":
+                    # Ostanek (ne uporabnikov streznik DNS): izbira velja, Scit zacne, ko ga »Popravi« pospravi.
+                    self.shramba.set("scit", True)
+                    self._cakaj_mozno()
+                return self.stanje()
+            if not namesti_pravilo():
+                self.napaka = "pravilo"
+                return self.stanje()
             self._zazeni()
-            if self.napaka in ("", "ni_omrezja", "ni_krajevnega", "ipv6"):
+            if self.napaka in ("", "ni_omrezja", BREZ_REZERVE):
                 # Brez omrezja ob vklopu nastavitev vseeno velja: straza zacne filtrirati, ko se racunalnik poveze.
                 self.shramba.set("scit", True)
-            else:
-                # Vrata zasedena ali brez pravic: ne pustimo napol vklopljenega (prej je razresevalnik tekel naprej,
-                # stikalo pa je kazalo izklop).
-                napaka = self.napaka
-                self._ustavi()
-                self.napaka = napaka
         else:
             self.shramba.set("scit", False)
             self._ustavi()
@@ -1778,14 +2719,18 @@ class Scit:
             print("[SafeerOS] scit: pravila:", type(e).__name__, e)
         with self._kljuc:
             if self.seznami is None:
-                self.seznami = Seznami(self.mapa)
+                self.seznami = skupni_seznami(zazeni=False) if self._skupni else Seznami(self.mapa)
             self.seznami.zazeni()
             if self.razresevalnik is None:
-                self.razresevalnik = RazresevalnikWin(self._kategorija, lambda: self.strezniki, self._naprej,
-                                                      zagonsko=self._zagonsko)
+                self.razresevalnik = Razresevalnik(self._kategorija, lambda: self.strezniki, self._naprej,
+                                                   zagonsko=self._zagonsko,
+                                                   izjema=lambda i: self._izjeme.get(i, 0) > self._ura()
+                                                   or webtor.je_stalna_izjema_scita(i),
+                                                   ip_groznje=self.seznami.ip_groznje)
                 self.razresevalnik.sifrirano_naprej = lambda: self.naprej()[0] != "router"
-            if not self.razresevalnik.zazeni():
-                self.napaka = "vrata"           # vrata 53 ima drug program: povemo, ne filtriramo tiho
+            vrata = self.razresevalnik.zazeni()
+            if not vrata:
+                self.napaka = "vrata"
                 return False
             self._uporabi()
             if self._straza is None:
@@ -1794,125 +2739,109 @@ class Scit:
             return bool(self.vmesniki)
 
     def _uporabi(self) -> None:
-        """DNS vseh povezanih vmesnikov SAMO na Scit (tudi po menjavi omrezja); strezniki naprej (krajevni DNS) se
-        preberejo tu, ne ob vsaki poizvedbi. Brez krajevnega DNS ostane seznam prazen: SERVFAIL, nic tujega."""
+        """DNS vseh povezanih vmesnikov na nas razresevalnik (tudi po menjavi omrezja); strezniki upstream
+        se preberejo tu, ne ob vsaki poizvedbi."""
         r = self.razresevalnik
         if r is None or not r.vrata:
             return
-        stanje = beri_vmesnike()
-        if stanje is None:
-            return          # branje ni uspelo: nic ne spreminjamo (prej je izmislil vmesnika »Ethernet« in »Wi-Fi«)
-        z6 = isinstance(r, RazresevalnikWin) and r.ima_ipv6()
-        spomin = self._spomin()
-        nov_spomin = dict(spomin)
+        cilj = "%s:%d" % (NASLOV, r.vrata)
+        povezani = vmesniki_povezani()
+        lastni = {v: upstream_strezniki(v) for v in povezani}
         strezniki: List[str] = []
-        vmesniki: List[str] = []
-        mimo6: List[str] = []
-        novo = zavrnjeno = False
-        for v in stanje:
-            ime = v["ime"]
-            lastni, zapis = krajevni_dns(v, spomin.get(ime))
-            if zapis is not None:
-                nov_spomin[ime] = zapis
-            for s in lastni:
+        for v in povezani:
+            for s in lastni[v]:
+                s = za_vticnico(s, v)
                 if s not in strezniki:
                     strezniki.append(s)
-            scit4, tuji6 = na_scitu(v, z6)
-            if (not scit4 or (z6 and tuji6)) and time.monotonic() >= self._naslednji_poskus.get(ime, 0.0):
-                izid = usmeri(ime, z6)
-                if izid:
-                    novo, scit4 = True, True
-                    tuji6 = tuji6 and izid != "ok"
-                    if izid == "ok":
-                        self._neuspehi.pop(ime, None)
-                        self._naslednji_poskus.pop(ime, None)
-                if izid != "ok":
-                    # Ni slo (ali IPv6 ni slo): naslednji poskus cez 40 s, 80 s ... najvec 30 min - ne vsakih 20 s.
-                    n = self._neuspehi.get(ime, 0) + 1
-                    self._neuspehi[ime] = n
-                    self._naslednji_poskus[ime] = time.monotonic() + min(1800.0, 20.0 * (2 ** n))
-                    zavrnjeno = zavrnjeno or not izid
-            elif not scit4:
-                zavrnjeno = True
-            if scit4:
-                vmesniki.append(ime)
-                if tuji6:
-                    mimo6.append(ime)
-        if nov_spomin != spomin:
-            self._zapisi_spomin(nov_spomin)
-        self.strezniki = strezniki       # brez tujega rezervnega razresevalnika (prej 1.1.1.1, 9.9.9.9)
-        self.mimo_ipv6 = mimo6
-        if set(vmesniki) != set(self.vmesniki) or (vmesniki and self._straza_padca is None):
-            self._ustavi_strazo_padca()
-            if vmesniki:
-                self._straza_padca = zazeni_strazo_padca(os.getpid(), [(x, self._rocni(x)) for x in vmesniki])
-        self.vmesniki = vmesniki
-        if self.napaka in ("", "ni_omrezja", "pravice", "ipv6", "ni_krajevnega"):
-            if not vmesniki:
-                self.napaka = "pravice" if zavrnjeno else "ni_omrezja"
-            elif mimo6:
-                self.napaka = "ipv6"
-            elif not strezniki and self.naprej()[0] == "router":
-                self.napaka = "ni_krajevnega"
-            else:
+        # Kam posredujemo, mora biti znano, PREDEN resolved poslje prvo poizvedbo: brez odgovora bi takoj presel na
+        # rezervo in Scit zaobsel. Brez krajevnega DNS ostane seznam prazen: razresevalnik odgovori SERVFAIL takoj,
+        # tujega razresevalnika ne izberemo namesto uporabnika (lastnik; prej 1.1.1.1 in 9.9.9.9, najdba 4. 11. 2026).
+        self.strezniki = strezniki
+        novo = zavrnjeno = tuje = False
+        smemo: Optional[bool] = None
+        for v in povezani:
+            dns = dns_vmesnika(v)
+            if tuj_scit(dns, r.vrata):
+                tuje = True          # varuje ga Scit drugega prijavljenega uporabnika: ne tekmujemo z njim
+                if v in self.vmesniki:
+                    self.vmesniki.remove(v)
+                continue
+            # Nastavimo (znova), ce nas ni na prvem mestu (NetworkManager je po novi povezavi poslal svoje) ali ce
+            # je resolved presel na rezervo (nas razresevalnik mu ni odgovoril pravocasno).
+            # Brez rezerve (drugi korak je zadnjic padel): poskusimo znova ob vsakem pregledu straze.
+            if (not dns.startswith(cilj) or trenutni_streznik(v) not in ("", cilj, NASLOV)
+                    or v in self.brez_rezerve):
+                if smemo is None:
+                    smemo = pravilo_namesceno()
+                napaka = usmeri(v, r.vrata, lastni[v]) if smemo else "pravilo"
+                if napaka == BREZ_REZERVE:
+                    self.brez_rezerve.add(v)       # Scit filtrira, a ob padcu Safeer OS ali za Docker DNS ne dela
+                elif napaka:
+                    zavrnjeno = True
+                    self.brez_rezerve.discard(v)
+                    if v in self.vmesniki:
+                        self.vmesniki.remove(v)
+                    continue
+                else:
+                    self.brez_rezerve.discard(v)
+                novo = True
+            if v not in self.vmesniki:
+                self.vmesniki.append(v)
+                if smemo is None:
+                    smemo = pravilo_namesceno()
+                if smemo:
+                    uredi_domene(v)
+        self.vmesniki = [v for v in self.vmesniki if v in povezani]
+        self.brez_rezerve &= set(self.vmesniki)
+        if self.vmesniki or tuje:
+            if self.brez_rezerve:
+                if self.napaka in ("", "ni_omrezja", "pravilo"):
+                    self.napaka = BREZ_REZERVE
+            elif self.napaka in ("ni_omrezja", "pravilo", BREZ_REZERVE):
                 self.napaka = ""
+        else:
+            # Povezan vmesnik, ki ga ne smemo nastaviti = ni dovoljenja (pravilo polkit); sicer ni omrezja.
+            self.napaka = "pravilo" if zavrnjeno else "ni_omrezja"
         if novo:
             izprazni_predpomnilnik()     # ze razresena (zdaj blokirana) imena naj ne ostanejo v predpomnilniku
 
-    def _ustavi_strazo_padca(self) -> None:
-        p, self._straza_padca = self._straza_padca, None
-        if p is not None:
-            try:
-                p.kill()
-                p.wait(timeout=5)
-            except Exception:  # noqa: BLE001 - ze koncan
-                pass
-
-    def _ozivi(self) -> None:
-        """Razresevalnik ne odgovarja: zazenemo ga znova; ce ne gre (vrata je vzel drug program), vmesnikom vrnemo
-        krajevni DNS - racunalnik ne sme ostati brez DNS - in to povemo (napaka »vrata«)."""
-        r = self.razresevalnik
-        if r is None:
-            return
-        r.ustavi()
-        if r.zazeni():
-            if self.napaka == "vrata":
-                self.napaka = ""
-            return
-        for v in list(self.vmesniki):
-            povrni(v, self._rocni(v))
-        self.vmesniki = []
-        self._ustavi_strazo_padca()
-        self.napaka = "vrata"
+    def po_zastoju(self) -> None:
+        """Proces je stal (stiska sistema): resolved je morda presel na usmerjevalnik - straza naj preveri takoj."""
+        self._pregled_takoj = True
 
     def _strazi(self) -> None:
         jaz = threading.current_thread()
-        tihih = 0
+        zadnjic, znak = time.monotonic(), znak_dns()
         while self._straza is jaz:
-            time.sleep(PREGLED_S)
-            if self._straza is not jaz or not self.vklopljen or self.razresevalnik is None:
+            time.sleep(UTRIP_S)
+            if self._straza is not jaz or not self.vklopljen or self.razresevalnik is None or not self.razresevalnik.vrata:
                 return
+            # Sprememba omrezja (NetworkManager je vmesniku poslal svoje streznike) se pozna takoj; prehod resolved na
+            # rezervo pa datoteke ne spremeni, zato redni pregled ostane.
+            # Znak preberemo PRED pregledom: kar se spremeni med njim ali po njem (NetworkManager po ponovnem
+            # zagonu resolved poslje svoje streznike z zamikom), sprozi se en pregled ob naslednjem utripu.
+            nov_znak = znak_dns()
+            if nov_znak == znak and time.monotonic() - zadnjic < PREGLED_S and not self._pregled_takoj:
+                continue
+            self._pregled_takoj = False
             try:
                 with self._kljuc:
-                    r = self.razresevalnik
-                    if r.vrata and _odgovori_kanarcku(r.vrata, 0.5):
-                        tihih = 0
-                    else:
-                        tihih += 1
-                        if tihih >= 2 or not r.vrata:
-                            self._ozivi()
                     self._uporabi()
-            except Exception as e:  # noqa: BLE001 - straza ne sme umreti
-                print("[SafeerOS] scit: straza:", type(e).__name__, e)
+            except Exception:
+                pass
+            self._preveri_dovoljenje()       # npr. pravilo je kdo namestil ali odstranil medtem (do 30 s predpomnjeno)
+            zadnjic, znak = time.monotonic(), nov_znak
 
     def _ustavi(self) -> None:
         with self._kljuc:
             self._straza = None
-            for v in list(self.vmesniki):
-                povrni(v, self._rocni(v))
+            # Brez dovoljenja (pravilo polkit je kdo odstranil) ne sprasujemo za geslo: DNS dela naprej prek rezerve,
+            # NetworkManager pa ob naslednji povezavi nastavi svoje.
+            if self.vmesniki and pravilo_namesceno():
+                for v in list(self.vmesniki):
+                    povrni(v)
             self.vmesniki = []
-            self.mimo_ipv6 = []
-            self._ustavi_strazo_padca()
+            self.brez_rezerve = set()
             if self.razresevalnik is not None:
                 self.razresevalnik.ustavi()
             if self.seznami is not None:
@@ -1920,6 +2849,5 @@ class Scit:
 
     def koncaj(self) -> None:
         """Ob izhodu iz Safeer OS: brez razresevalnika bi racunalnik ostal brez DNS, zato povrnemo."""
-        r = self.razresevalnik
-        if self.vmesniki or self._straza_padca is not None or (r is not None and r.vrata):
+        if self.vmesniki:
             self._ustavi()
