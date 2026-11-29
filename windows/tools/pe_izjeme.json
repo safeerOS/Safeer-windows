@@ -140,7 +140,7 @@
     "CFG",
     "CET"
    ],
-   "razlog": "Tuja datoteka (odlocitev lastnika 25. 10. 2026: tuje datoteke niso nasa skrb, mi skrbimo za svoje): razsiritve Python (CPython, PySide6, cryptography, cffi, PyAV 18.1.0, Pillow 12.3.0): uradne gradnje brez /guard:cf in /CETCOMPAT; /GS imajo. Izmerjeno 25. 10. 2026 (28 + 65 datotek; kolesi PyAV 49 in Pillow 8)",
+   "razlog": "Tuja datoteka (odlocitev lastnika 25. 10. 2026: tuje datoteke niso nasa skrb, mi skrbimo za svoje): razsiritve Python (CPython, PySide6, cryptography, cffi, PyAV 18.1.0, Pillow 12.3.0 in 13.0.0): uradne gradnje brez /guard:cf in /CETCOMPAT; /GS imajo. Izmerjeno 25. 10. 2026 (28 + 65 datotek; kolesi PyAV 49 in Pillow 8)",
    "tuja": true,
    "sha256": {
     "_asyncio.pyd": [
@@ -492,28 +492,36 @@
      "68abd3b3626acb404f75ecfd0e773ed33deebf1f58c7220c9ba99a3c6db9f1a7"
     ],
     "_avif.cp312-win_amd64.pyd": [
+     "3c31d65c8b3b4c91ac2838d5c843a6b2479d775b6904fe654d60b56d41772411",
      "6731dce52baab0b96b0eeb3c664844b5b42c2168ea8668af2430e2fbdd2dfbd8"
     ],
     "_imaging.cp312-win_amd64.pyd": [
+     "7140f56d38dd6cd51512f8122386bcb914c5df2a82eb5f719c973527d9213cee",
      "c8c519ec72bf75b2945b4fc4afa854af2fca8b970a403134f9ddda3e164d85e9"
     ],
     "_imagingcms.cp312-win_amd64.pyd": [
+     "2640857cace64d69735bdcaa3987e9ad70f85168abc1a8662079c77ac44b5301",
      "c89c633ae1bf3f26a327d14ff688db66628e19c9866ab925479f27dcb60a2d6f"
     ],
     "_imagingft.cp312-win_amd64.pyd": [
-     "77c6d37de41733df40fb36d9af47644989ac17da036515e759303969edb22c48"
+     "77c6d37de41733df40fb36d9af47644989ac17da036515e759303969edb22c48",
+     "985228f6086171978abb5d04f2f625c489fdc9d7f0a92f2077a621ff184a599e"
     ],
     "_imagingmath.cp312-win_amd64.pyd": [
+     "01c6f9de6f0d6ed46d1df1d4a9cdf47e399306870453f26a5326368f7db0b3ad",
      "82ac45c41a008854d05f67deda298b65a7bed850d0d79a3af861ed583f6e7d62"
     ],
     "_imagingmorph.cp312-win_amd64.pyd": [
-     "b8523bbce8b322b4b931863c61b8107156b3f23fe1bbbfe0bc3fa318ea662fb0"
+     "b8523bbce8b322b4b931863c61b8107156b3f23fe1bbbfe0bc3fa318ea662fb0",
+     "e74547cf128ee13d81d7c4ef6d5be079f230062b5a8e9ec648afdc9ce228af39"
     ],
     "_imagingtk.cp312-win_amd64.pyd": [
-     "690cc1cae4a2dc8594a342b9241e691dcc89d81dad4cddcefdf285275365a2b1"
+     "690cc1cae4a2dc8594a342b9241e691dcc89d81dad4cddcefdf285275365a2b1",
+     "e1c87f73e96d2269395624d03b3808300f4b0f795f5fad1ecc3d1492e5dcc7c2"
     ],
     "_webp.cp312-win_amd64.pyd": [
-     "9823cebb84f425af3ac1e7437259bc176e7ad7e25d7fa829b0e1a3e55c11be70"
+     "9823cebb84f425af3ac1e7437259bc176e7ad7e25d7fa829b0e1a3e55c11be70",
+     "bb9c64d38a6e4857bd3358e14dbe6cf3a4593b1efcd1185fdba1ef8931550896"
     ]
    }
   },
