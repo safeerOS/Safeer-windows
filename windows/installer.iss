@@ -84,6 +84,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#AppSourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#ifndef Predvajalnik
+; Scit brez UAC ob prvem vklopu (lastnik 29. 11. 2026): namestitev kot skrbnik pripravi nalogo SafeerScitDns.
+Source: "scit-dns-namesti.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "scit-dns-odstrani.ps1"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 
 [Icons]
 #ifdef Predvajalnik
@@ -134,6 +139,9 @@ Root: HKA; Subkey: "Software\Classes\.html\OpenWithProgids"; ValueType: string; 
 #endif
 
 [Run]
+#ifndef Predvajalnik
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\scit-dns-namesti.ps1"""; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode; StatusMsg: "Safeer Ščit: priprava zaščite DNS ..."
+#endif
 #ifdef Predvajalnik
 Filename: "{app}\{#AppExe}"; Parameters: "{#AppArgs}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 #else
@@ -141,6 +149,12 @@ Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags
 #endif
 
 #ifndef Predvajalnik
+#ifndef Predvajalnik
+[UninstallRun]
+; DNS nazaj in naloga proc, preden se datoteke odstranijo (sicer ostane DNS 127.0.0.1 brez Scita = brez interneta).
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\scit-dns-odstrani.ps1"""; Flags: runhidden waituntilterminated; Check: IsAdminInstallMode; RunOnceId: "SafeerScitDnsOdstrani"
+#endif
+
 [Code]
 // Naloga 43 (27. 10. 2026): kdor ima staro namestitev 1.0.51 (install.ps1: Go zaganjalnik v %LOCALAPPDATA%\SafeerOS,
 // koda v SafeerOS\app), je po namestitvi 1.0.52 imel dve namestitvi: dve ikoni »Safeer OS« na namizju in v Start,

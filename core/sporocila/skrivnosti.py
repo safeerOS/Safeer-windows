@@ -8,6 +8,8 @@ pomnilniku, dokler Safeer OS tece - ob naslednjem zagonu jo Sporocila vprasajo z
 
 from __future__ import annotations
 
+import json
+import os
 import sys
 from typing import Callable, Optional
 
@@ -172,24 +174,77 @@ def _win_pozabi(kljuc: str) -> None:
     adv.CredDeleteW(_win_cilj(kljuc), 1, 0)
 
 
+# ------------------------------------------------------------------ Linux: zrcalo v datoteki 0600
+# Lastnik 29. 11. 2026: zbirka gesel se po samodejni prijavi ne sme zakleniti in kanali (IDLE: ManjkaSkrivnost) ne
+# smejo obstati; kar velja za lastnika, velja za vsakega uporabnika. Kopija skrivnosti je v datoteki samo za lastnika
+# (kot zbirka brez gesla); Safeer jo bere pred zbirko, vsako shranjevanje in pozabljanje pa jo posodobi.
+ZRCALO_POT: Optional[str] = None
+
+
+def _zrcalo_pot() -> str:
+    if ZRCALO_POT:
+        return ZRCALO_POT
+    osnova = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(osnova, "safeer-os", "zrcalo-sporocila.json")
+
+
+def _zrcalo_beri() -> dict:
+    try:
+        with open(_zrcalo_pot(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _zrcalo_pisi(d: dict) -> bool:
+    pot = _zrcalo_pot()
+    try:
+        os.makedirs(os.path.dirname(pot), exist_ok=True)
+        tmp = pot + ".%d.tmp" % os.getpid()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        os.replace(tmp, pot)
+        return True
+    except OSError:
+        return False
+
+
+def _zrcalo_shrani(kljuc: str, vrednost: str) -> bool:
+    d = _zrcalo_beri()
+    if d.get(kljuc) == vrednost:
+        return True
+    d[kljuc] = vrednost
+    return _zrcalo_pisi(d)
+
+
+def _zrcalo_pozabi(kljuc: str) -> None:
+    d = _zrcalo_beri()
+    if kljuc in d:
+        del d[kljuc]
+        _zrcalo_pisi(d)
+
+
 def shrani(kljuc: str, vrednost: str) -> bool:
-    """True, ce je skrivnost shranjena v sistemsko zbirko; False = samo v pomnilniku."""
+    """True, ce je skrivnost shranjena (zbirka ali zrcalo); False = samo v pomnilniku."""
     if sys.platform == "win32":
         try:
             return _win_shrani(kljuc, vrednost)
         except Exception:
             return False
+    v_zrcalu = _zrcalo_shrani(kljuc, vrednost)
     if _v_flatpaku():
         try:
-            return _ss_shrani(kljuc, vrednost)
+            return _ss_shrani(kljuc, vrednost) or v_zrcalu
         except Exception:
-            return False
+            return v_zrcalu
     try:
         Secret = _secret()
         return bool(Secret.password_store_sync(_SHEMA, {"application": STORITEV, "key": kljuc},
-                                               Secret.COLLECTION_DEFAULT, "Safeer Sporočila", vrednost, None))
+                                               Secret.COLLECTION_DEFAULT, "Safeer Sporočila", vrednost, None)) or v_zrcalu
     except Exception:
-        return False
+        return v_zrcalu
 
 
 def preberi(kljuc: str) -> Optional[str]:
@@ -198,16 +253,24 @@ def preberi(kljuc: str) -> Optional[str]:
             return _win_preberi(kljuc)
         except Exception:
             return None
+    v_zrcalu = _zrcalo_beri().get(kljuc)
+    if v_zrcalu:
+        return v_zrcalu         # brez iskanja v zbirki: zaklenjena zbirka bi vprasala za geslo ali obvisela
+    vrednost = None
     if _v_flatpaku():
         try:
-            return _ss_preberi(kljuc)
+            vrednost = _ss_preberi(kljuc)
         except Exception:
-            return None
-    try:
-        Secret = _secret()
-        return Secret.password_lookup_sync(_SHEMA, {"application": STORITEV, "key": kljuc}, None)
-    except Exception:
-        return None
+            vrednost = None
+    else:
+        try:
+            Secret = _secret()
+            vrednost = Secret.password_lookup_sync(_SHEMA, {"application": STORITEV, "key": kljuc}, None)
+        except Exception:
+            vrednost = None
+    if vrednost:
+        _zrcalo_shrani(kljuc, vrednost)
+    return vrednost
 
 
 def pozabi(kljuc: str) -> None:
@@ -217,6 +280,7 @@ def pozabi(kljuc: str) -> None:
         except Exception:
             pass
         return
+    _zrcalo_pozabi(kljuc)
     if _v_flatpaku():
         try:
             _ss_pozabi(kljuc)

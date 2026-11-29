@@ -1,7 +1,9 @@
 """Računalnik naj ne zaspi sam, dokler Safeer predvaja ali dela za drugo napravo.
 
 Zadržimo samo SAMODEJNO spanje ob nedejavnosti, med videom tudi ohranjevalnik zaslona, zaklep in ugašanje zaslona -
-tako kot vsak predvajalnik. Zaprt pokrov in ročno spanje delujeta kot vedno: prenosnik v torbi mora zaspati.
+tako kot vsak predvajalnik. Zaprt pokrov in ročno spanje delujeta kot vedno: prenosnik v torbi mora zaspati. Edina izjema je PokrovLogind: dokler
+teče slika zaslona na drugi napravi (televizorju), zaprt pokrov prenosnika ne uspava (lastnik, 16. 11. 2026: ob
+zaprtju pokrova sta ugasnila slika na TV in Bluetooth); ob koncu prenosa se ključavnica sprosti; Safeer računalnika nikoli ne uspava sam (lastnik, 25. 11. 2026).
 Zadržanje velja, dokler živi naša povezava z vodilom seje; če se program sesuje, ga upravitelj seje sprosti sam.
 
 Linux - vmesniki po vrsti: org.gnome.SessionManager (Cinnamon, GNOME, MATE - en klic za spanje in zaslon), sicer
@@ -17,7 +19,9 @@ izbere zaledje po platformi; vmesnik (nastavi, po_dejavnosti, sprosti_vse, stanj
 from __future__ import annotations
 
 import logging
+import os
 import sys
+import threading
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -135,6 +139,147 @@ class BudnostDbus:
                                "org.freedesktop.ScreenSaver", "UnInhibit", "(u)", (zeton,), None)
             except Exception:  # noqa: BLE001 - seja se končuje ali storitve ni več: žeton je tako ali tako mrtev
                 pass
+
+
+# ------------------------------------------------------------------------------------------- Zaprt pokrov (Linux)
+def _logind_inhibit_pokrov(program: str, opis: str) -> int:
+    """Ključavnica logind »handle-lid-switch« (mode block): vrne datotečni opisnik; ključavnica velja, dokler je odprt."""
+    from gi.repository import Gio, GLib  # noqa: WPS433
+    vodilo = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    izid, fds = vodilo.call_with_unix_fd_list_sync(
+        "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "Inhibit",
+        GLib.Variant("(ssss)", ("handle-lid-switch", program, opis, "block")), GLib.VariantType("(h)"),
+        Gio.DBusCallFlags.NONE, 1500, None, None)
+    return int(fds.get(izid.unpack()[0]))
+
+
+def _logind_pokrov_zaprt() -> bool:
+    from gi.repository import Gio, GLib  # noqa: WPS433
+    vodilo = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    izid = vodilo.call_sync("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.DBus.Properties",
+                            "Get", GLib.Variant("(ss)", ("org.freedesktop.login1.Manager", "LidClosed")),
+                            GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE, 1500, None)
+    return bool(izid.unpack()[0])
+
+
+def _logind_drugi_drzijo_pokrov() -> bool:
+    """Ali pokrov ta trenutek zadrzuje se kdo drug (logind ListInhibitors: handle-lid-switch, block)."""
+    from gi.repository import Gio, GLib  # noqa: WPS433
+    vodilo = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    izid = vodilo.call_sync("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+                            "ListInhibitors", None, GLib.VariantType("(a(ssssuu))"), Gio.DBusCallFlags.NONE, 1500, None)
+    return any("handle-lid-switch" in kaj.split(":") and nacin == "block"
+               for kaj, _kdo, _zakaj, nacin, _uid, _pid in izid.unpack()[0])
+
+
+def _logind_lastnost(ime: str):
+    from gi.repository import Gio, GLib  # noqa: WPS433
+    vodilo = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    izid = vodilo.call_sync("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.DBus.Properties",
+                            "Get", GLib.Variant("(ss)", ("org.freedesktop.login1.Manager", ime)),
+                            GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE, 1500, None)
+    return izid.unpack()[0]
+
+
+def politika_pokrova_uspava(docked: bool, na_omrezju: bool, ravnanje: str, ravnanje_omrezje: str,
+                            ravnanje_dok: str) -> bool:
+    """Ali bi logind ob zaprtem pokrovu sam uspaval (logind.conf HandleLidSwitch*). Vrstni red kot v logind:
+    dok ali zunanji zaslon, nato zunanje napajanje, nato privzeto. Prazen »ExternalPower« pomeni »kot privzeto«."""
+    if docked:
+        izbrano = ravnanje_dok
+    elif na_omrezju and ravnanje_omrezje:
+        izbrano = ravnanje_omrezje
+    else:
+        izbrano = ravnanje
+    return izbrano in ("suspend", "hibernate", "hybrid-sleep", "suspend-then-hibernate", "sleep")
+
+
+def _logind_politika_uspava() -> bool:
+    try:
+        na_omrezju = bool(_logind_lastnost("OnExternalPower"))
+    except Exception:  # noqa: BLE001 - starejsi logind brez te lastnosti
+        na_omrezju = False
+    return politika_pokrova_uspava(bool(_logind_lastnost("Docked")), na_omrezju,
+                                   str(_logind_lastnost("HandleLidSwitch")),
+                                   str(_logind_lastnost("HandleLidSwitchExternalPower")),
+                                   str(_logind_lastnost("HandleLidSwitchDocked")))
+
+
+def _logind_uspavaj() -> None:
+    from gi.repository import Gio, GLib  # noqa: WPS433
+    vodilo = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    vodilo.call_sync("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+                     "Suspend", GLib.Variant("(b)", (False,)), None, Gio.DBusCallFlags.NONE, 3000, None)
+
+
+class PokrovLogind:
+    """Zaprt pokrov prenosnika ne uspava računalnika, dokler dela za drugo napravo (slika zaslona na televizorju).
+
+    Brez tega je logind ob zaprtju pokrova uspaval računalnik, ugasnila sta slika na TV in Bluetooth (izmerjeno
+    16. 11. 2026, dnevnik: »Lid closed. Suspending...«). Ključavnica je na ravni logind in brez roota; velja, dokler je
+    odprt njen opisnik, zato ob sesutju programa izgine sama. Več razlogov (sej) hkrati ena ključavnica. Ko zadnji
+    razlog odpade, se ključavnica sprosti; Safeer računalnika ne uspava sam (lastnik 25. 11. 2026: brez spanja,
+    sicer Link ne deluje), odloči sistem po svojih nastavitvah."""
+
+    def __init__(self, program: str = "Safeer", odpri: Optional[Callable] = None,
+                 pokrov_zaprt: Optional[Callable] = None, uspavaj: Optional[Callable] = None,
+                 drugi_drzijo: Optional[Callable] = None, politika: Optional[Callable] = None) -> None:
+        self.program = program
+        self._politika = politika or _logind_politika_uspava
+        self._drugi = drugi_drzijo or _logind_drugi_drzijo_pokrov
+        self._odpri = odpri or _logind_inhibit_pokrov
+        self._zaprt = pokrov_zaprt or _logind_pokrov_zaprt
+        self._uspavaj = uspavaj or _logind_uspavaj
+        self._razlogi: set = set()
+        self._fd: Optional[int] = None
+        self._kljucavnica = threading.Lock()
+
+    def drzi(self, razlog: str, opis: str = "") -> bool:
+        """Zadrži ključavnico za `razlog`. Vrne, ali zaprt pokrov res ne uspava (False: ni Linuxa ali ni logind)."""
+        if not sys.platform.startswith("linux"):
+            return False
+        with self._kljucavnica:
+            if razlog in self._razlogi:
+                return self._fd is not None
+            if self._fd is None:
+                try:
+                    self._fd = self._odpri(self.program, opis or self.program)
+                except Exception as e:  # noqa: BLE001 - brez logind pokrov deluje kot vedno
+                    _log.warning("Ključavnice pokrova ni mogoče vzeti: %s", e)
+                    return False
+            self._razlogi.add(razlog)
+            return True
+
+    def sprosti(self, razlog: str) -> None:
+        with self._kljucavnica:
+            if razlog not in self._razlogi:
+                return
+            self._razlogi.discard(razlog)
+            if self._razlogi or self._fd is None:
+                return
+            fd, self._fd = self._fd, None
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            # Safeer racunalnika NIKOLI ne uspava sam (lastnik 25. 11. 2026: »Prenosnik se ne sme uspavati, ker
+            # drugace Link ne deluje«). Prej je ob zaprtem pokrovu po prenosu klical logind Suspend in s tem obsel
+            # sistemsko nastavitev (dok, zunanji zaslon, HandleLidSwitch=ignore; tedenski pregled 25. 11. 2026, S2).
+            # Zdaj samo zapisemo stanje; ali bo racunalnik zaspal, odloci sistem po svojih nastavitvah.
+            if self._zaprt() and not self._drugi():
+                _log.info("Prenos koncan, pokrov zaprt: Safeer ne uspava (sistem: %s)",
+                          "bi uspaval" if self._politika() else "ne uspava")
+        except Exception as e:  # noqa: BLE001
+            _log.warning("Preverba pokrova po prenosu ni uspela: %s", e)
+
+    def drzi_se(self) -> bool:
+        with self._kljucavnica:
+            return self._fd is not None
+
+
+#: Ena ključavnica na proces (Safeer OS, Control in prenos zaslona tečejo v istem procesu).
+POKROV = PokrovLogind("Safeer")
 
 
 # ---------------------------------------------------------------------------------------------------------- Windows

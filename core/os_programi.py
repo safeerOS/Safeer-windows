@@ -392,7 +392,43 @@ class NadzorProgramov:
             self._spremljane, self._cakane = spremljane, cakane
             if self.razporedi(self._mape()) == (spremljane, cakane):
                 break
+        # Paket deb: dpkg razpakira .desktop in ikono, sprozilec hicolor-icon-theme prepise icon-theme.cache sele
+        # sekunde kasneje (testni PC 26. 11. 2026: 7 s). Osvezitev ob .desktop prebere staro predpomnilnico in ikone ne
+        # najde, zato javimo tudi novo predpomnilnico teme in nove slike v pixmaps (tam predpomnilnice ni).
+        for mapa in self.mape_ikon(self._spremljane):
+            try:
+                nadzor = Gio.File.new_for_path(mapa).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+                nadzor.connect("changed", self._sprememba_ikon)
+                self._nadzori.append(nadzor)
+            except Exception:  # noqa: BLE001
+                continue
         return len(self._spremljane)
+
+    @staticmethod
+    def mape_ikon(mape: List[str], obstaja=os.path.isdir) -> List[str]:
+        """Mape ikon ob mapah z zaganjalniki: <podatki>/applications -> <podatki>/icons/hicolor, <podatki>/pixmaps
+        (v Flatpaku /run/host/usr/share/..., iste kot core/gostitelj.dodaj_ikone_gostitelja)."""
+        izid: List[str] = []
+        for m in mape:
+            if os.path.basename(m) != "applications":
+                continue
+            for p in (os.path.join(os.path.dirname(m), "icons", "hicolor"), os.path.join(os.path.dirname(m), "pixmaps")):
+                if p not in izid and obstaja(p):
+                    izid.append(p)
+        return izid
+
+    @staticmethod
+    def zadeva_ikone(ime: str) -> bool:
+        """Sprememba v mapi ikon, po kateri tema morda najde novo ikono."""
+        return ime == "icon-theme.cache" or ime.lower().endswith((".png", ".svg", ".xpm"))
+
+    def _sprememba_ikon(self, _nadzor, datoteka, _druga, _vrsta) -> None:
+        try:
+            ime = datoteka.get_basename() or ""
+        except Exception:  # noqa: BLE001
+            ime = ""
+        if self.zadeva_ikone(ime):
+            self._nacrtuj()
 
     @staticmethod
     def zadeva(ime: str) -> bool:

@@ -842,7 +842,7 @@ class SafeerOsWindow(QMainWindow):
         if hasattr(self.media_player, "poslji"):
             self.media_player.naprave_za_posiljanje = lambda: [{"id": n.get("id"), "ime": n.get("ime") or n.get("id")}
                                                                for n in self.control_backend._naprave_z_daljincem()]
-            self.media_player.ob_posiljanju = self.control_backend.predaja_ponudi
+            self.media_player.ob_posiljanju = self._poslji_na_napravo
         self.media_player.nazaj.connect(self._zapri_media)
         self.media_player.ozadje.connect(self._media_v_ozadju)
         self.zaslon.addWidget(self.media_player)
@@ -1851,6 +1851,30 @@ class SafeerOsWindow(QMainWindow):
         return {"ok": True, "message": {"play_pause": "Predvajaj/premor", "play": "Predvajaj", "pause": "Premor", "stop": "Ustavi",
                                         "next": "Naslednja", "naslednja": "Naslednja", "previous": "Prejšnja", "prejsnja": "Prejšnja",
                                         "seek": "Premik", "volume": "Glasnost"}.get(ukaz, ukaz), "data": stanje}
+
+    def _poslji_na_napravo(self, id_naprave: str) -> dict:
+        """»Predvajaj na« / »Poslji na napravo« (ena funkcija, lastnik 29. 11. 2026): film ali epizoda iz kataloga gre
+        kot identiteta (IMDb, sezona/epizoda, polozaj) z Link ukazom media.play - naprava (TV, telefon) jo predvaja z
+        lastnimi viri in zacne sama. Brez identitete (lastna datoteka) ali ce naprava media.play ne zna, ostane ponudba
+        datoteke (play.offer). Ista pot kot na Linuxu (core/predvajaj_na_tv.py)."""
+        from core import predvajaj_na_tv
+        cb = self.control_backend
+        ident = predvajaj_na_tv.identiteta(getattr(self.media_player, "current_item", None))
+        cilj = next((n for n in predvajaj_na_tv.naprave({"naprave": cb.vse_naprave()}) if n["id"] == str(id_naprave or "")), None)
+        if ident and cilj is not None:
+            try:
+                with self._media_kljuc:
+                    polozaj = float((self._media_stanje or {}).get("polozaj") or 0)
+            except (AttributeError, TypeError, ValueError):
+                polozaj = 0.0
+            if polozaj > 0:
+                ident["polozajMs"] = str(int(polozaj * 1000))
+            izid = predvajaj_na_tv.poslji(lambda: {"naprave": cb.vse_naprave()},
+                                          lambda nid, dejanje, pj: cb.ukaz_pocakaj(nid, dejanje, json.loads(pj), cas=8.0),
+                                          str(id_naprave), ident)
+            return {"ok": bool(izid.get("ok")), "koda": izid.get("razlog") or "", "ime": izid.get("ime") or "",
+                    "prikaz": "predvaja" if izid.get("ok") else ""}
+        return cb.predaja_ponudi(id_naprave)
 
     def _zapri_media(self) -> None:
         self.media_player.stop()
