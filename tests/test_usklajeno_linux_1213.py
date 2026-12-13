@@ -46,7 +46,48 @@ class BarvneOznake(unittest.TestCase):
                 return "ok"
         self.assertEqual(z._pretvori(Okvir(), 1920, 1080, "nv12"), "ok")
         self.assertIn("dst_color_range", klici[0])          # najprej poskusi polni razpon
-        self.assertEqual(klici[-1], ["format", "height", "width"])
+        self.assertTrue(any(k == ["dst_color_range", "format", "height", "width"] for k in klici))   # vmesni poskus
+        self.assertEqual(klici[-1], ["dst_colorspace", "format", "height", "width"])   # uspel je poskus samo z barvnim prostorom
+
+
+class OdpriKodirnik(unittest.TestCase):
+    def _zajem(self, zavrni_barve):
+        zaj = z.H264Zajem.__new__(z.H264Zajem)
+        zaj.sirina, zaj.visina, zaj.fps = 1920, 1080, 30
+        odprti = []
+
+        class C:
+            def __init__(self):
+                self.options = {}
+                odprti.append(self)
+
+            def open(self):
+                if zavrni_barve and hasattr(self, "color_range"):
+                    raise RuntimeError("kodirnik ne sprejme oznak")
+
+        class Av:
+            class CodecContext:
+                @staticmethod
+                def create(ime, nacin):
+                    return C()
+        zaj._av = Av
+        return zaj, odprti
+
+    def test_zavrnjene_oznake_ponovi_isti_kodirnik_brez_njih(self):
+        zaj, odprti = self._zajem(True)
+        c = zaj._odpri("h264_nvenc", 8_000_000)
+        self.assertEqual(len(odprti), 2)                 # isti kodirnik dvakrat, ne naslednji
+        self.assertFalse(hasattr(c, "color_range"))
+
+    def test_sprejete_oznake_odprejo_enkrat(self):
+        zaj, odprti = self._zajem(False)
+        c = zaj._odpri("libx264", 8_000_000)
+        self.assertEqual(len(odprti), 1)
+        self.assertEqual(c.color_range, 2)
+        self.assertIn("x264-params", c.options)
+
+    def test_brez_oznak_ni_x264_params(self):
+        self.assertNotIn("x264-params", z._moznosti("libx264", barve=False))
 
 
 class MostKopiraj(unittest.TestCase):

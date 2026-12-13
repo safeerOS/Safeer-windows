@@ -54,10 +54,12 @@ def kodirnik_na_voljo() -> Optional[str]:
 KODIRNIKI = ("h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libx264")
 
 
-def _moznosti(ime: str) -> dict:
+def _moznosti(ime: str, barve: bool = True) -> dict:
     if ime == "libx264":
-        return {"preset": "veryfast", "tune": "zerolatency", "profile": "high",
-                "x264-params": "fullrange=on:colorprim=bt709:transfer=bt709:colormatrix=bt709"}
+        o = {"preset": "veryfast", "tune": "zerolatency", "profile": "high"}
+        if barve:
+            o["x264-params"] = "fullrange=on:colorprim=bt709:transfer=bt709:colormatrix=bt709"
+        return o
     if ime == "h264_mf":
         return {"rate_control": "cbr", "scenario": "display_remoting"}
     if ime == "h264_qsv":
@@ -86,22 +88,32 @@ def barvne_oznake(c) -> list:
     return zavrnjeno
 
 
+_USPEL_POSKUS = [None]      # kateri poskus reformat je uspel (izpisemo enkrat: na PC vidno brez ugibanja)
+
+
 def _pretvori(okvir, sirina, visina, pix_fmt):
-    """okvir.reformat s polnim razponom in BT.709, kjer ga razlicica PyAV zna; sicer kot prej (oznake brez pretvorbe lazejo,
-    zato se vsaka vrsta argumentov poskusi posebej, od najbogatejse do prazne)."""
+    """okvir.reformat s polnim razponom in BT.709, kjer ga razlicica PyAV zna; poskusi od najbogatejsega do praznega.
+    Zadnji poskus (brez barvnih argumentov) je vedenje pred popravkom; njegova napaka se dvigne naprej."""
     osnova = {} if sirina is None else {"width": sirina, "height": visina}
     osnova["format"] = pix_fmt
     poskusi = (
         {"dst_colorspace": 1, "dst_color_range": 2, "src_color_range": 2, "threads": 4},
         {"dst_colorspace": 1, "dst_color_range": 2, "src_color_range": 2},
+        {"dst_color_range": 2, "dst_colorspace": 1},
+        {"dst_color_range": 2},
+        {"dst_colorspace": 1},
         {"threads": 4},
         {},
     )
-    for dodatek in poskusi:
+    for dodatek in poskusi[:-1]:
         try:
-            return okvir.reformat(**osnova, **dodatek)
+            r = okvir.reformat(**osnova, **dodatek)
         except (TypeError, ValueError):  # razlicica PyAV tega argumenta ali vrednosti ne pozna
             continue
+        if _USPEL_POSKUS[0] is None:
+            _USPEL_POSKUS[0] = sorted(dodatek)
+            print(f"[Zaslon] pretvorba barv: uspel poskus {sorted(dodatek)}", flush=True)
+        return r
     return okvir.reformat(**osnova)
 
 
@@ -287,6 +299,17 @@ class H264Zajem:
         print(f"[Zaslon] zajem {'DXGI' if self._dxgi else 'GDI'}, kodirnik {self.kodirnik}, {self.sirina}x{self.visina} @ {self.fps}")
 
     def _odpri(self, ime: str, bitrate: int):
+        """Odpre kodirnik z barvnimi oznakami; ce ga zavrne zaradi njih, ISTI kodirnik se enkrat brez njih (slabsa slika je
+        boljsa od zajema na slabsem kodirniku ali brez zajema; svetovalec 13. 12. 2026)."""
+        try:
+            return self._odpri_enkrat(ime, bitrate, True)
+        except Exception as e:  # noqa: BLE001 - kodirnik, ki ga kartica nima, se pokaze tukaj; naslednji poskus pove
+            print(f"[Zaslon] {ime} z barvnimi oznakami ni odprt ({e}); poskus brez oznak", flush=True)
+        c = self._odpri_enkrat(ime, bitrate, False)
+        print(f"[Zaslon] {ime} odprt BREZ barvnih oznak", flush=True)
+        return c
+
+    def _odpri_enkrat(self, ime: str, bitrate: int, barve: bool):
         c = self._av.CodecContext.create(ime, "w")
         c.width, c.height = self.sirina, self.visina
         c.pix_fmt = "yuv420p" if ime == "libx264" else "nv12"
@@ -296,10 +319,11 @@ class H264Zajem:
         c.gop_size = self.fps
         c.max_b_frames = 0
         c.bit_rate = int(bitrate)
-        c.options = _moznosti(ime)
-        zavrnjeno = barvne_oznake(c)
-        if zavrnjeno:
-            print(f"[Zaslon] barvne oznake niso sprejete ({', '.join(zavrnjeno)}): kodirnik {ime}", flush=True)
+        c.options = _moznosti(ime, barve)
+        if barve:
+            zavrnjeno = barvne_oznake(c)
+            if zavrnjeno:
+                print(f"[Zaslon] barvne oznake niso sprejete ({', '.join(zavrnjeno)}): kodirnik {ime}", flush=True)
         c.open()
         return c
 
