@@ -136,9 +136,11 @@ def dns_vmesnika(vmesnik: str) -> str:
 
 def upstream_strezniki(vmesnik: str) -> List[str]:
     """Kam posredujemo: prvotni DNS vmesnika (DHCP ali ročno), brez nas. Ko smo ga ze nastavili, ga beremo iz shrambe."""
-    trenutni = [s for s in _streznik_vmesnika(vmesnik) if s != NASLOV]
-    if trenutni:
+    vsi = _streznik_vmesnika(vmesnik)
+    trenutni = [s for s in vsi if s != NASLOV]
+    if trenutni and NASLOV not in vsi:
         return trenutni
+    # Smo ze nastavljeni: ostali naslovi so NASA javna rezerva (SET), ne prvotni DNS; posredujemo na shranjene prvotne.
     shranjeni = [s for s in _preberi_stanje().get(vmesnik, []) if s != NASLOV]
     return shranjeni or list(REZERVNI_STREZNIKI)   # kot dosedanji Scit na Windows: brez znanega DNS posredujemo javnim
 
