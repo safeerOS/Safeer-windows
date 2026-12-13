@@ -102,6 +102,28 @@ class MostKopiraj(unittest.TestCase):
             self.test_windows_most_pozna_metodo_kopiraj()
 
 
+class UvoziCore(unittest.TestCase):
+    def test_vsak_uvoz_iz_core_obstaja(self):
+        """Skupna koda iz Linuxa uvaza module, ki jih Windows ni imel (dpkg_pot, varen_url ...): ImportError ob zagonu."""
+        import ast
+        core = {p.stem for p in (KOREN / "core").glob("*.py")} | {p.name for p in (KOREN / "core").iterdir() if p.is_dir()}
+        manjka = {}
+        for p in list((KOREN / "core").rglob("*.py")) + list((KOREN / "windows").rglob("*.py")):
+            try:
+                drevo = ast.parse(p.read_text(encoding="utf-8"))
+            except (SyntaxError, UnicodeDecodeError):
+                continue
+            for n in ast.walk(drevo):
+                if isinstance(n, ast.ImportFrom) and n.module == "core":
+                    for a in n.names:
+                        if a.name not in core:
+                            manjka.setdefault(a.name, []).append(p.name)
+                elif isinstance(n, ast.ImportFrom) and n.module and n.module.startswith("core.") \
+                        and n.module.split(".")[1] not in core:
+                    manjka.setdefault(n.module, []).append(p.name)
+        self.assertEqual(manjka, {})
+
+
 class MejaPrevzema(unittest.TestCase):
     def test_meja_je_dvakrat_najvecja_zakonita_velikost(self):
         # Linux: 2 * link_delta.NAJVEC_VELIKOST (4 GiB); Windows link_delta nima, zato je vrednost trdo zapisana.
