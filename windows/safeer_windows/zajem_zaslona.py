@@ -56,7 +56,8 @@ KODIRNIKI = ("h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libx264")
 
 def _moznosti(ime: str) -> dict:
     if ime == "libx264":
-        return {"preset": "veryfast", "tune": "zerolatency", "profile": "high"}
+        return {"preset": "veryfast", "tune": "zerolatency", "profile": "high",
+                "x264-params": "fullrange=on:colorprim=bt709:transfer=bt709:colormatrix=bt709"}
     if ime == "h264_mf":
         return {"rate_control": "cbr", "scenario": "display_remoting"}
     if ime == "h264_qsv":
@@ -66,6 +67,42 @@ def _moznosti(ime: str) -> dict:
     if ime == "h264_amf":
         return {"usage": "ultralowlatency", "rc": "cbr"}
     return {}
+
+
+#: Barvne oznake toka kot na Linuxu (core/link_zaslon.py BSF_*, 13. 12. 2026): polni razpon PC 0-255 in BT.709. Brez njih
+#: televizor isti zaslon prikaze drugace glede na izvor (blede barve). Vrednosti so ffmpeg: AVCOL_RANGE_JPEG=2, BT709=1.
+BARVNE_OZNAKE = {"color_range": 2, "colorspace": 1, "color_primaries": 1, "color_trc": 1}
+
+
+def barvne_oznake(c) -> list:
+    """Nastavi barvne oznake na kodirniku PRED c.open(). Vrne imena, ki jih PyAV ali kodirnik ni sprejel (ne podira zajema:
+    razlicice PyAV imajo razlicne lastnosti; prezrta oznaka je slabsa slika, ne izguba zajema)."""
+    zavrnjeno = []
+    for ime, vrednost in BARVNE_OZNAKE.items():
+        try:
+            setattr(c, ime, vrednost)
+        except Exception:  # noqa: BLE001 - AttributeError, TypeError ali ValueError glede na razlicico PyAV
+            zavrnjeno.append(ime)
+    return zavrnjeno
+
+
+def _pretvori(okvir, sirina, visina, pix_fmt):
+    """okvir.reformat s polnim razponom in BT.709, kjer ga razlicica PyAV zna; sicer kot prej (oznake brez pretvorbe lazejo,
+    zato se vsaka vrsta argumentov poskusi posebej, od najbogatejse do prazne)."""
+    osnova = {} if sirina is None else {"width": sirina, "height": visina}
+    osnova["format"] = pix_fmt
+    poskusi = (
+        {"dst_colorspace": 1, "dst_color_range": 2, "src_color_range": 2, "threads": 4},
+        {"dst_colorspace": 1, "dst_color_range": 2, "src_color_range": 2},
+        {"threads": 4},
+        {},
+    )
+    for dodatek in poskusi:
+        try:
+            return okvir.reformat(**osnova, **dodatek)
+        except (TypeError, ValueError):  # razlicica PyAV tega argumenta ali vrednosti ne pozna
+            continue
+    return okvir.reformat(**osnova)
 
 
 def dxgi_na_voljo() -> bool:
@@ -260,6 +297,9 @@ class H264Zajem:
         c.max_b_frames = 0
         c.bit_rate = int(bitrate)
         c.options = _moznosti(ime)
+        zavrnjeno = barvne_oznake(c)
+        if zavrnjeno:
+            print(f"[Zaslon] barvne oznake niso sprejete ({', '.join(zavrnjeno)}): kodirnik {ime}", flush=True)
         c.open()
         return c
 
@@ -276,10 +316,7 @@ class H264Zajem:
             okvir.planes[0].update(surova)
         except Exception:
             okvir = self._av.VideoFrame.from_ndarray(surova, format="bgra")
-        try:
-            return okvir.reformat(width=self.sirina, height=self.visina, format=self._c.pix_fmt, threads=4)
-        except TypeError:  # starejsi PyAV brez niti
-            return okvir.reformat(width=self.sirina, height=self.visina, format=self._c.pix_fmt)
+        return _pretvori(okvir, self.sirina, self.visina, self._c.pix_fmt)
 
     def _slika(self):
         if self._dxgi is not None:
@@ -293,7 +330,7 @@ class H264Zajem:
         slika = ImageGrab.grab()
         if slika.size != (self.sirina, self.visina):
             slika = slika.resize((self.sirina, self.visina))
-        okvir = self._av.VideoFrame.from_image(slika).reformat(format=self._c.pix_fmt)
+        okvir = _pretvori(self._av.VideoFrame.from_image(slika), None, None, self._c.pix_fmt)
         okvir.pts = self._st
         self._st += 1
         return okvir

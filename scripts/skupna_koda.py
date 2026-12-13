@@ -12,6 +12,8 @@ Ukazi (LINUX = pot do kopije Safeer-linux na commitu ref ali novejsem):
   preveri LINUX      - napaka, ce se skupna datoteka razlikuje ali je v core/ datoteka brez razvrstitve (CI)
   prenesi LINUX REF  - skupne datoteke prepise iz LINUX in zapise REF (rocno, pred commitom na Windows)
   porocilo LINUX     - koliko vrstic se razlikuje pri zacasno razlicnih (za uskladitev po vrsti)
+  most LINUX         - metode mostu, ki jih Linux os.js klice, Windows (os_app.py) pa nima: samo opozorilo s stevilom
+                       (assets/os ni na seznamu skupne kode, zaostanek mora biti viden, ne tih)
 """
 
 from __future__ import annotations
@@ -88,8 +90,26 @@ def porocilo(linux: Path) -> int:
     return 0
 
 
+def metode_mostu(linux: Path) -> tuple:
+    """(klici Linux os.js, obdelane na Windows, manjkajoce): klic("ime" v os.js proti `metoda == "ime"` v os_app.py."""
+    js = (linux / "assets" / "os" / "os.js").read_text(encoding="utf-8", errors="replace")
+    klici = set(re.findall(r'klic\("([A-Za-z0-9_]+)"', js))
+    app = (KOREN / "windows" / "safeer_windows" / "os_app.py").read_text(encoding="utf-8", errors="replace")
+    imam = set(re.findall(r'metoda\s*==\s*"([A-Za-z0-9_]+)"', app)) | set(re.findall(r'metoda in \(([^)]*)\)', app) and
+                                                                        re.findall(r'"([A-Za-z0-9_]+)"', " ".join(re.findall(r'metoda in \(([^)]*)\)', app))))
+    return klici, imam, sorted(klici - imam)
+
+
+def most(linux: Path) -> int:
+    klici, imam, manjka = metode_mostu(linux)
+    print("OPOZORILO: Windows most ne obdela %d od %d metod, ki jih klice Linux os.js" % (len(manjka), len(klici)))
+    for m in manjka:
+        print("  " + m)
+    return 0
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or sys.argv[1] not in ("preveri", "prenesi", "porocilo"):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("preveri", "prenesi", "porocilo", "most"):
         print(__doc__)
         sys.exit(2)
     pot = Path(sys.argv[2])
@@ -97,4 +117,6 @@ if __name__ == "__main__":
         sys.exit(preveri(pot))
     if sys.argv[1] == "prenesi":
         sys.exit(prenesi(pot, sys.argv[3] if len(sys.argv) > 3 else ""))
+    if sys.argv[1] == "most":
+        sys.exit(most(pot))
     sys.exit(porocilo(pot))
