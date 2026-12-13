@@ -116,10 +116,9 @@ def _zapisi_stanje(d: dict) -> None:
     pot = _stanje_pot()
     try:
         os.makedirs(os.path.dirname(pot), exist_ok=True)
-        tmp = pot + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
+        from core import shramba_json
+        with shramba_json.atomsko_odpri(pot) as f:
             json.dump(d, f)
-        os.replace(tmp, pot)
     except OSError:
         pass
 

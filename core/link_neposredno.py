@@ -918,11 +918,11 @@ def poisci_oglas(hub_id: str, kljuc_huba_b64: str, rok_s: float = 5.0,
         preveri = link_kripto.preveri
     try:
         if prenesi is None:
-            from core import link_rele
+            from core import link_rele, varen_url
             pot = "/v1/presence?device_id=%s" % hub_id
             z = urllib.request.Request("https://%s%s" % (link_rele.GOSTITELJ, pot),
                                        headers=dict(link_rele.podpisane_glave("GET", pot), **{"User-Agent": link_rele.UA}))
-            with urllib.request.urlopen(z, timeout=rok_s) as r:
+            with varen_url.odpri(z, timeout=rok_s) as r:
                 odgovor = json.loads(r.read(65536).decode("utf-8"))
         else:
             odgovor = prenesi(hub_id)

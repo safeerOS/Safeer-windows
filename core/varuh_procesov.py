@@ -240,27 +240,39 @@ BESEDILA = {
     "sl": {"os": "Safeer OS se je večkrat zapored ustavil",
            "os_opis": "Namizje ostane. Na namizju izberite »Zaženi znova« ali se znova prijavite.",
            "lupina": "Namizje Safeer se je večkrat zapored ustavilo",
-           "lupina_opis": "Safeer OS teče naprej. Namizje se vrne ob naslednji prijavi."},
+           "lupina_opis": "Safeer OS teče naprej. Namizje se vrne ob naslednji prijavi.",
+           "program": "Program »%s« se ni zagnal",
+           "program_opis": "Takoj po zagonu se je končal z napako."},
     "en": {"os": "Safeer OS stopped several times in a row",
            "os_opis": "The desktop stays. Choose “Start again” on the desktop or sign in again.",
            "lupina": "The Safeer desktop stopped several times in a row",
-           "lupina_opis": "Safeer OS keeps running. The desktop comes back at your next sign-in."},
+           "lupina_opis": "Safeer OS keeps running. The desktop comes back at your next sign-in.",
+           "program": "“%s” did not start",
+           "program_opis": "It stopped with an error right after starting."},
     "de": {"os": "Safeer OS wurde mehrmals hintereinander beendet",
            "os_opis": "Der Desktop bleibt. Wählen Sie auf dem Desktop „Erneut starten“ oder melden Sie sich neu an.",
            "lupina": "Der Safeer-Desktop wurde mehrmals hintereinander beendet",
-           "lupina_opis": "Safeer OS läuft weiter. Der Desktop kommt bei der nächsten Anmeldung zurück."},
+           "lupina_opis": "Safeer OS läuft weiter. Der Desktop kommt bei der nächsten Anmeldung zurück.",
+           "program": "Das Programm „%s“ wurde nicht gestartet",
+           "program_opis": "Es wurde direkt nach dem Start mit einem Fehler beendet."},
     "es": {"os": "Safeer OS se ha detenido varias veces seguidas",
            "os_opis": "El escritorio sigue. Elige «Iniciar de nuevo» en el escritorio o vuelve a iniciar sesión.",
            "lupina": "El escritorio de Safeer se ha detenido varias veces seguidas",
-           "lupina_opis": "Safeer OS sigue en marcha. El escritorio vuelve en el próximo inicio de sesión."},
+           "lupina_opis": "Safeer OS sigue en marcha. El escritorio vuelve en el próximo inicio de sesión.",
+           "program": "El programa «%s» no se ha iniciado",
+           "program_opis": "Se ha cerrado con un error justo después de iniciarse."},
     "fr": {"os": "Safeer OS s'est arrêté plusieurs fois de suite",
            "os_opis": "Le bureau reste. Choisissez « Redémarrer » sur le bureau ou reconnectez-vous.",
            "lupina": "Le bureau Safeer s'est arrêté plusieurs fois de suite",
-           "lupina_opis": "Safeer OS continue de fonctionner. Le bureau revient à la prochaine connexion."},
+           "lupina_opis": "Safeer OS continue de fonctionner. Le bureau revient à la prochaine connexion.",
+           "program": "Le programme « %s » n'a pas démarré",
+           "program_opis": "Il s'est arrêté avec une erreur juste après son lancement."},
     "it": {"os": "Safeer OS si è fermato più volte di seguito",
            "os_opis": "Il desktop resta. Scegli «Avvia di nuovo» sul desktop o accedi di nuovo.",
            "lupina": "Il desktop di Safeer si è fermato più volte di seguito",
-           "lupina_opis": "Safeer OS continua a funzionare. Il desktop torna al prossimo accesso."},
+           "lupina_opis": "Safeer OS continua a funzionare. Il desktop torna al prossimo accesso.",
+           "program": "Il programma «%s» non si è avviato",
+           "program_opis": "Si è chiuso con un errore subito dopo l'avvio."},
 }
 
 
@@ -672,9 +684,27 @@ class Varuh:
             if k.startswith("SAFEER_") and k != "SAFEER_DEBUG":
                 cisto.pop(k, None)
 
+        if os.sep not in ukaz[0]:
+            # Golega imena ne predamo Popenu: razresimo ga po PATH okolja, ki ga bo dobil otrok
+            # (uporabnikov PATH brez nasih zasebnih poti), in zazenemo razreseno absolutno pot.
+            # Nerazresljivega zavrnemo - prej bi Popen iskal po PATH varuha in ob napaki vrnil isto,
+            # a klicatelj z drugim PATH bi lahko dolocil, kaj se zazene. Popolne zavrnitve golega imena
+            # ni: varuh zaganja tudi druge programe klicateljev (npr. gio launch, gtk-launch), ki bi
+            # se sicer zlomili (naloga 5: samo odpiralniki gredo prek core/gostitelj.orodje()).
+            pot = shutil.which(ukaz[0], path=cisto.get("PATH"))
+            if pot is None:
+                return {"ok": False, "napaka": "program ni najden: %s" % ukaz[0]}
+            ukaz = [pot] + ukaz[1:]
+
+        # Zagon programa iz menija (gio launch, gtk-launch): isti ukaz, le z nadzornikom, ki opazi takojsnje sesutje.
+        zagon = ukaz
+        ime = os.path.basename(ukaz[0])
+        if (ime == "gtk-launch" and len(ukaz) > 1) or (ime == "gio" and ukaz[1:2] == ["launch"] and len(ukaz) > 2):
+            zagon = [sys.executable, "-I", "-S", os.path.abspath(__file__), "--zagon"] + ukaz
+
         try:
             proc = subprocess.Popen(
-                ukaz,
+                zagon,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -915,7 +945,7 @@ class Varuh:
 
 
 # ---------------------------------------------------------------------------------------------- obvestilo uporabniku
-def obvesti_uporabnika(naslov: str, besedilo: str) -> bool:
+def obvesti_uporabnika(naslov: str, besedilo: str, nujnost: int = 2) -> bool:
     """Obvestilo namizja brez Gtk: org.freedesktop.Notifications.Notify po vodilu seje (ista pot kot core/obvestila.py
     brez Gio.Application), klic z gdbus - Gio (gi, +MB) v varuhu ne nalagamo. Samo ob obupu (redko), zato subprocess
     tu (leni uvoz). Brez notify-send (pravilo tests/test_obvestila.py): gdbus je del GLib (libglib2.0-bin je v
@@ -926,12 +956,71 @@ def obvesti_uporabnika(naslov: str, besedilo: str) -> bool:
         return False
     ukaz = ["gdbus", "call", "--session", "--timeout", "5", "--dest", "org.freedesktop.Notifications",
             "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.Notifications.Notify",
-            "Safeer OS", "0", "safeer-os", naslov, besedilo, "[]", "{'urgency': <byte 2>}", "0"]
+            "Safeer OS", "0", "safeer-os", naslov, besedilo, "[]", "{'urgency': <byte %d>}" % nujnost, "0"]
     try:
         return subprocess.run(ukaz, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=10).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+# ---------------------------------------------------------------------------------------------- sesutje ob zagonu
+#: Program, ki se v tem casu konca s sesutjem ali kodo napake, se ni zagnal.
+ROK_ZAGONA_S = 10
+
+
+def je_sesutje(koda: int) -> bool:
+    """Koda 0 (program z enim primerkom, zaganjalnik) in konec po zelji uporabnika (HUP, INT, KILL, TERM - tudi kot
+    128+signal iz ovoja, npr. flatpak run) niso sesutje; 126 je uporabnikov preklic gesla (pkexec)."""
+    if koda < 0:
+        return -koda in (signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL, signal.SIGFPE, signal.SIGSYS,
+                        signal.SIGTRAP)
+    return koda not in (0, 126) and koda - 128 not in (signal.SIGHUP, signal.SIGINT, signal.SIGKILL, signal.SIGTERM)
+
+
+def sporoci_sesutje(vnos: str, koda: int) -> None:
+    """Zapis v dnevnik in obvestilo namizja. [vnos] je pot ali ime datoteke .desktop."""
+    import configparser
+    j = jezik()
+    ime = os.path.basename(vnos).removesuffix(".desktop")
+    try:
+        c = configparser.ConfigParser(interpolation=None, strict=False)
+        c.read(vnos, encoding="utf-8")
+        e = c["Desktop Entry"]
+        ime = e.get("name[%s]" % j) or e.get("name") or ime
+    except (OSError, KeyError, ValueError, configparser.Error):
+        pass
+    _dnevnik("program se ni zagnal: %s (koda %d)" % (os.path.basename(vnos), koda))
+    obvesti_uporabnika(BESEDILA[j]["program"] % ime, BESEDILA[j]["program_opis"], nujnost=1)
+
+
+def nadzoruj_zagon(ukaz: list) -> int:
+    """Lasten kratkozivi proces: `gio launch` zazene program in takoj konca, zato njegova koda o programu ne pove nic.
+    Kot »subreaper« program po koncu gio podedujemo in pocakamo na njegovo kodo najvec ROK_ZAGONA_S; nato koncamo
+    (program tece naprej). Vnosi z DBusActivatable nimajo otroka - teh ne vidimo."""
+    import ctypes
+    ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)          # PR_SET_CHILD_SUBREAPER
+    rok = time.monotonic() + ROK_ZAGONA_S
+    vnos = ukaz[2] if os.path.basename(ukaz[0]) == "gio" else ukaz[1]
+    _, status = os.waitpid(os.posix_spawn(ukaz[0], ukaz, os.environ), 0)
+    koda = os.waitstatus_to_exitcode(status)
+    if koda == 0:
+        with open("/proc/self/task/%d/children" % os.getpid(), encoding="ascii") as d:
+            otroci = [int(x) for x in d.read().split()]
+        if not otroci:
+            return 0
+        program = min(otroci)          # zagnan pred svojimi potomci (njihovi PID so visji)
+        koncan = 0
+        while not koncan and time.monotonic() < rok:
+            koncan, status = os.waitpid(program, os.WNOHANG)
+            if not koncan:
+                time.sleep(0.1)
+        if not koncan:
+            return 0
+        koda = os.waitstatus_to_exitcode(status)
+    if je_sesutje(koda):
+        sporoci_sesutje(vnos, koda)
+    return 0
 
 
 # ---------------------------------------------------------------------------------------------- zagon
@@ -1107,6 +1196,12 @@ def _pid_varuha(mapa: str) -> int:
 
 def main(argumenti: list | None = None) -> int:
     argumenti = list(sys.argv[1:] if argumenti is None else argumenti)
+    if argumenti[:1] == ["--zagon"]:
+        try:
+            return nadzoruj_zagon(argumenti[1:])
+        except OSError as e:                # zaganjalnik, /proc ali waitpid: zapis namesto neujete izjeme
+            _dnevnik("nadzor zagona ni uspel: %s" % type(e).__name__)
+            return 1
     koren = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     python = sys.executable or "/usr/bin/python3"
     mapa = mapa_izvajanja()

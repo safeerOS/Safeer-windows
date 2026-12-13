@@ -19,7 +19,7 @@ from core import sqlite_baza
 
 
 GLASBA = frozenset({".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".oga", ".opus", ".wma"})
-VIDEO = frozenset({".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".ogv", ".ts"})
+VIDEO = frozenset({".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".ogv", ".ts", ".mpg", ".mpeg"})
 SLIKE = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"})
 PODPRTE = GLASBA | VIDEO | SLIKE
 NAJVEC_V_MAPI = 5000
@@ -308,6 +308,11 @@ class Knjiznica:
             return
         stej = pot not in self._steto and pozicija >= os_police.prag_stetja(trajanje)
         ogledan = os_police.je_ogledano(pozicija, trajanje)
+        # Glasbi mesto hranimo samo, ko je posnetek dolg (podcast, set); »ogledano« in 90 % veljata samo za video.
+        if trajanje >= os_police.DOLG_ZVOK_S:
+            with self._baza() as baza:
+                baza.execute("UPDATE mediji SET pozicija=?, trajanje=? WHERE pot=? AND vrsta='glasba'",
+                             (0 if pozicija >= trajanje - 20 else min(pozicija, trajanje), trajanje, pot))
         pozicija = 0 if pozicija >= trajanje - 20 or ogledan else min(pozicija, trajanje)
         with self._baza() as baza:
             spremenjeno = baza.execute("""UPDATE mediji SET pozicija=?, trajanje=?, predvajanj=predvajanj + ?,

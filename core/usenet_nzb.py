@@ -259,6 +259,8 @@ def _datoteka(el) -> Optional[Datoteka]:
 def razcleni(podatki: bytes) -> Nzb:
     """NZB (bajti) -> Nzb z datotekami v vrstnem redu dokumenta in segmenti po stevilki. Napaka: NapakaNzb(izid)."""
     besedilo = _besedilo(bytes(podatki))
+    # Ni varen_xml.fromstring: NZB razclenjujemo sproti (XMLPullParser) in sproti brisemo obdelane datoteke -
+    # cel ElementTree iz 20 MiB vhoda bi zasedel stotine MiB. DTD/entitete zavrne ze _besedilo pred razclenitvijo.
     razclenjevalnik = ET.XMLPullParser(events=("start", "end"))
     koren = None
     globina = elementov = datotek = segmentov = 0

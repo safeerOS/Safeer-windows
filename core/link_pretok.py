@@ -200,6 +200,18 @@ class LokalniPretok:
                 self._poti[_kljuc_poti(vir)] = p
         return p
 
+    def rele(self, cilj: str):
+        """Krajevni konec poti zunaj doma do naprave `cilj` (eden na napravo; uporablja ga tudi gledalec zaslona)."""
+        with self._zaklep:
+            rele = self._releji.get(cilj)
+            if rele is None:
+                # Zunaj doma: najprej neposredno (javni naslov doma, ce ga je naprava objavila in preverila), sicer
+                # prek releja - isto krajevna vrata (core/link_neposredno.LokalniOdZunaj).
+                from core import link_neposredno
+                rele = (self._rele_za or link_neposredno.od_zunaj)(cilj)
+                self._releji[cilj] = rele
+        return rele
+
     def _pot_prek_releja(self, vir: Vir, zdaj: float) -> Optional[_Pot]:
         if not vir.kljuc or os.environ.get("SAFEER_GLOBAL_LINK", "1").strip() == "0":
             return None
@@ -208,14 +220,7 @@ class LokalniPretok:
             cilj = link_rele.id_iz_kljuca(vir.kljuc)
         except Exception:
             return None
-        with self._zaklep:
-            rele = self._releji.get(cilj)
-            if rele is None:
-                # Zunaj doma: najprej neposredno (javni naslov doma, ce ga je naprava objavila in preverila), sicer
-                # prek releja - isto krajevno vrata (core/link_neposredno.LokalniOdZunaj).
-                from core import link_neposredno
-                rele = (self._rele_za or link_neposredno.od_zunaj)(cilj)
-                self._releji[cilj] = rele
+        rele = self.rele(cilj)
         vrata = int(getattr(rele, "vrata", 0) or 0)
         with self._zaklep:
             odtis = self._odtisi_releja.get(cilj, "")

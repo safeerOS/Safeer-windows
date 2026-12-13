@@ -22,7 +22,6 @@ import base64
 import binascii
 import concurrent.futures
 import http.client
-import ipaddress
 import json
 import re
 import socket
@@ -31,6 +30,8 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from typing import Callable, Optional
+
+from .varen_naslov import _ni_javen
 
 ID_MANIFESTA = "org.stremio.webtor.io"
 GOSTITELJ = "webtor.io"
@@ -420,17 +421,9 @@ def scit_dovoljena(ime: str, naucene: dict, zdaj: int) -> bool:
 # ------------------------------------------------------------------ sonda
 
 def javen_ip(naslov: str) -> bool:
-    """Naslov IP je javen: ne zanka, ne zasebno omrezje (RFC 1918, ULA), ne link-local, ne CGNAT, ne vecvrocno."""
-    try:
-        a = ipaddress.ip_address(str(naslov).split("%", 1)[0])
-    except ValueError:
-        return False
-    a = getattr(a, "ipv4_mapped", None) or a
-    if a.version == 6:
-        for vgrajen in (getattr(a, "sixtofour", None), (getattr(a, "teredo", None) or (None, None))[1]):
-            if vgrajen is not None and not javen_ip(str(vgrajen)):
-                return False
-    return bool(a.is_global) and not a.is_multicast
+    """Naslov IP je javen: ne zanka, ne zasebno omrezje (RFC 1918, ULA), ne link-local, ne CGNAT, ne vecvrocno - tudi
+    ce je tak IPv4 vdelan v IPv6 (::ffff:, 6to4, Teredo, NAT64, ::a.b.c.d)."""
+    return not _ni_javen(str(naslov))
 
 
 class ZasebenNaslov(OSError):

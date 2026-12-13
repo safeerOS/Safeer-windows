@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import webkit_filters
+from . import varen_url, webkit_filters
 from .signed_feed import _atomic_write, isti_gostitelj
 
 EASYLIST_URL = "https://easylist.to/easylist/easylist.txt"
@@ -68,7 +68,7 @@ def default_fetch(url: str, etag: str, last_modified: str):
     if last_modified:
         request.add_header("If-Modified-Since", last_modified)
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - fixed https URL
+        with varen_url.odpri(request, timeout=30) as response:
             if response.geturl().split(":", 1)[0].lower() != "https":
                 raise ListRejected("redirected away from HTTPS")
             if not isti_gostitelj(url, response.geturl()):

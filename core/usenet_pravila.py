@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Optional, Sequence
 
 from . import debrid_pravila as P
+from . import varen_xml
 
 VRSTA = "usenet"
 PREDPONA = "usenet:"
@@ -273,12 +274,20 @@ def _lokalno(tag: str) -> str:
 def zadetki(xml: str, osn: str) -> list:
     """Zadetki iz odgovora RSS. DOCTYPE/ENTITY zavrnemo pred razclenitvijo (XXE, eksplozija entitet). Povezava NZB je
     `enclosure url`, sicer `link`; samo https ali http do istega gostitelja v domacem omrezju. Ponovljene povezave in
-    izdaje (isti naslov in velikost) enkrat; najvec NAJVEC_ZADETKOV."""
+    izdaje (isti naslov in velikost) enkrat; najvec NAJVEC_ZADETKOV.
+
+    Dvojna zascita: strozji regex pred razclenitvijo (zavrne tudi zunanji DOCTYPE, ki ga varen_xml spusti; veljaven
+    Newznab RSS ga nima) in varen_xml na ravni expat.
+    Vhod z znakom NUL zavrnemo ze tu: XML 1.0 NUL prepoveduje, odjemalec (debrid.py) pa telo dekodira kot UTF-8 z
+    nadomescanjem - RSS v UTF-16 bi imel NUL med vsakim znakom in regex za <!DOCTYPE ga ne bi ujel, odlocitev pa ne
+    sme biti odvisna od tega, kako expat ravna z NUL."""
     besedilo = str(xml or "")
+    if "\x00" in besedilo:
+        return []
     if len(besedilo) > NAJVEC_ODGOVORA_BAJTOV or re.search(r"<!(DOCTYPE|ENTITY)", besedilo, re.I):
         return []
     try:
-        koren = ET.fromstring(besedilo)
+        koren = varen_xml.fromstring(besedilo)
     except (ET.ParseError, ValueError):
         return []
     gost_ix = (urllib.parse.urlsplit(osn).hostname or "").lower() if osn else None

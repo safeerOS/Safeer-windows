@@ -24,6 +24,7 @@ from typing import Callable, List, Optional
 
 from core import gneca
 from core import link_vticnik
+from core import varen_url
 from core import os_deskriptorji
 
 GOSTITELJ = "link.safeer.si"
@@ -621,7 +622,7 @@ class AgentHuba:
         telo = json.dumps(prisotnost).encode()
         z = urllib.request.Request(f"https://{GOSTITELJ}/v1/presence", data=telo, method="POST",
                                    headers=dict(podpisane_glave("POST", "/v1/presence", telo), **{"Content-Type": "application/json", "User-Agent": UA}))
-        with urllib.request.urlopen(z, timeout=15) as r:
+        with varen_url.odpri(z, timeout=15) as r:
             r.read()
 
     def _kanal(self, kanal: str) -> None:

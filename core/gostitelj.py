@@ -15,9 +15,32 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-from typing import List, Sequence
+from typing import List, Optional, Sequence
+
+from core import root_ukaz
 
 PREDPONA = "/run/host"
+
+
+def orodje(ime: str) -> Optional[str]:
+    """Absolutna pot orodja `ime` (npr. xdg-open, gio, playerctl), None ce ga ni.
+
+    Pot se ne trdo kodira: zunaj Flatpaka jo najde shutil.which po uporabnikovem
+    PATH (lastnik, 10. 12. 2026: PATH se lahko razlikuje). V Flatpaku ima
+    prednost ovoj v /app/host-bin (packaging/flatpak_host_wrappers.sh), ki
+    orodje zazene na gostitelju (flatpak-spawn --host); /app/host-bin ni v PATH
+    peskovnika, zato bi which() sam nasel samo runtime peskovnika (njegov
+    xdg-open gre prek portala in vprasa se enkrat). Ce ovoja ni (starejsi
+    paket), pade nazaj na which(). Ime s `/` zavrnemo (samo golo ime).
+    """
+    if not ime or os.sep in ime:
+        return None
+    if v_flatpaku():
+        ovoj = os.path.join(root_ukaz.OVOJI_FLATPAK, ime)
+        if os.path.isfile(ovoj) and os.access(ovoj, os.X_OK):
+            return ovoj
+    pot = shutil.which(ime)
+    return os.path.abspath(pot) if pot else None  # PATH ima lahko relativne mape (».«)
 
 
 def v_flatpaku() -> bool:

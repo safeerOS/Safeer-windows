@@ -26,6 +26,7 @@ from typing import Callable, Optional, Sequence
 from . import debrid_pravila as P
 from . import tok_izbira
 from . import usenet_pravila as U
+from .varen_naslov import je_domac, je_zanka, odpri_varno, odpri_z_zetonom
 
 _log = logging.getLogger("safeer.debrid")
 
@@ -117,36 +118,17 @@ def _beri_omejeno(o, meja: int = P.NAJVEC_ODGOVORA) -> bytes:
     return podatki
 
 
-class _BrezPreusmeritve(urllib.request.HTTPRedirectHandler):
-    """Zahteva s kljucem (v glavi ali v naslovu) ne sledi preusmeritvi (AGENTS.md: omrezje s kljucem). urllib.urlopen
-    ob 3xx kopira glavo Authorization tudi v zahtevo drugemu gostitelju (izmerjeno 25. 10. 2026, Python 3.12.3, dva
-    lokalna streznika): 302 storitve ali vmesnega posrednika bi odnesel kljuc. Odgovor 3xx je zato napaka storitve."""
-
-    def redirect_request(self, *_a, **_k):
-        return None
-
-
 def _odpri_s_kljucem(zahteva: urllib.request.Request, rok: float):
-    """urlopen brez sledenja preusmeritvam: 3xx pride kot urllib.error.HTTPError s kodo odgovora."""
-    return urllib.request.build_opener(_BrezPreusmeritve()).open(zahteva, timeout=rok)  # nosec B310 - naslovi storitev
-
-
-class _SkokNzb(urllib.request.HTTPRedirectHandler):
-    """Prenos NZB (kljuc indeksatorja v naslovu) sledi preusmeritvi samo, ce skok dovoli U.dovoljen_skok - Android
-    (Usenet.nzb) preusmeritvam NZB sledi, zato jih ne zavrnemo vseh; nikoli s https na http in ne na tuj http."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not U.dovoljen_skok(req.full_url, newurl):
-            _log.info("usenet nzb: preusmeritev zavrnjena")
-            return None
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+    """urlopen brez sledenja preusmeritvam: 3xx pride kot urllib.error.HTTPError s kodo odgovora. Indeksator po http
+    (domace omrezje) dobi pripet naslov (varen_naslov.odpri_z_zetonom)."""
+    return odpri_z_zetonom(zahteva, rok)
 
 
 def klic(naslov: str, kljuc: Optional[str], metoda: str = "GET", obrazec: Optional[list] = None,
          rok: float = 20.0, telo: Optional[tuple] = None) -> Odgovor:
     """Klic s kljucem v glavi (ali, samo pri requestdl, v naslovu); [obrazec] gre kot application/x-www-form-urlencoded,
     [telo] je (bajti, Content-Type) - npr. multipart z NZB za Usenet. Odgovor najvec P.NAJVEC_ODGOVORA bajtov (vecji je
-    napaka). Preusmeritvi ne sledi (_BrezPreusmeritve): 3xx je Odgovor s to kodo, kljuc ne gre drugam."""
+    napaka). Preusmeritvi ne sledi (_odpri_s_kljucem): 3xx je Odgovor s to kodo, kljuc ne gre drugam."""
     glave = {"Accept": "application/json", "User-Agent": "SafeerOS/1.0"}
     if kljuc:
         glave["Authorization"] = P.glava_avtorizacije(kljuc)
@@ -552,8 +534,10 @@ def izmeri(ponudnik: str, url: str) -> Optional[P.Meritev]:
     """Ping (cas do odgovora) in hitrost (do MERITEV_BAJTOV ali MERITEV_S, Range). Naslova ne zapisemo (vsebuje zeton)."""
     zacetek = time.monotonic()
     try:
-        zahteva = urllib.request.Request(url, headers={"Range": "bytes=0-%d" % (P.MERITEV_BAJTOV - 1), "User-Agent": "SafeerOS/1.0"})
-        with urllib.request.urlopen(zahteva, timeout=4) as o:
+        # L1, naloga 2: zacetni naslov je https (preveri tok()), gol urlopen pa je sledil
+        # preusmeritvi na zasebni naslov. Zdaj skozi skupni preverjevalnik.
+        with odpri_varno(url, glave={"Range": "bytes=0-%d" % (P.MERITEV_BAJTOV - 1), "User-Agent": "SafeerOS/1.0"},
+                         timeout=4) as o:
             if not 200 <= o.status < 300:
                 return None
             odziv = time.monotonic()
@@ -718,13 +702,18 @@ def _isti_gostitelj(a: str, b: str) -> bool:
         return False
 
 
-def usenet_nzb(povezava: str, rok: float = 30.0) -> tuple:
-    """NZB z indeksatorja: (bajti, "") ali (None, napaka). Povezava vsebuje kljuc - ne gre v dnevnik; vsak skok
-    preusmeritve preveri U.dovoljen_skok (_SkokNzb)."""
+def usenet_nzb(povezava: str, rok: float = 30.0, indeksator: str = "") -> tuple:
+    """NZB z indeksatorja: (bajti, "") ali (None, napaka). Povezava vsebuje kljuc - ne gre v dnevnik. Povezava je iz
+    odgovora indeksatorja (nezaupana): v domace omrezje sme samo, ce je domac [indeksator], ki ga je vpisal uporabnik
+    (DNS in pripet naslov, core/varen_naslov); vsak skok preveri se U.dovoljen_skok (Android Usenet.nzb jim sledi)."""
     try:
         zahteva = urllib.request.Request(povezava, headers={"User-Agent": "SafeerOS/1.0"})
         try:
-            with urllib.request.build_opener(_SkokNzb()).open(zahteva, timeout=rok) as o:  # nosec B310 - skoki preverjeni
+            with odpri_varno(zahteva, timeout=rok, dovoli_http=True,     # http omeji U.dovoljen_skok / U.zadetki
+                             dovoli_domace=bool(indeksator) and je_domac(indeksator),
+                             zanka=bool(indeksator) and je_zanka(indeksator),
+                             samo_domaci=zahteva.type == "http",    # kljuc po http nikoli na javni IPv6 imena .local
+                             dovoli_skok=U.dovoljen_skok) as o:
                 koda, telo, koncni = o.status, _beri_do(o, U.NAJVEC_NZB_BAJTOV + 1), o.geturl()
         except urllib.error.HTTPError as e:
             koda, telo, koncni = e.code, _beri_do(e, 64 * 1024) if e.fp else b"", e.geturl()
@@ -1294,6 +1283,10 @@ class Debrid:
         """(osnova, kljuc) ali None. Naslov je lahko zaseben (streznik v domacem omrezju), zato je tudi sifriran."""
         return self._indeksator_iz(self._nastavitve())
 
+    def _osnova_indeksatorja(self) -> str:
+        ix = self.indeksator()
+        return ix[0] if ix else ""
+
     def _indeksator_iz(self, d: dict) -> Optional[tuple]:
         u = d.get("usenet") or {}
         if not isinstance(u, dict) or not u.get("url") or not u.get("kljuc"):
@@ -1583,7 +1576,7 @@ class Debrid:
             return None, Izid(napaka=U.NAPAKA_INDEKSATOR, ponudnik=ponudnik)
         nzb = self._nzb_zapomnjen(id_toka)
         if nzb is None:
-            nzb, napaka = usenet_nzb(povezava)
+            nzb, napaka = usenet_nzb(povezava, indeksator=self._osnova_indeksatorja())
             # Stanje kljuca indeksatorja sledi uporabi (401 ali Newznab 100-102 -> »ne velja«, NZB -> velja).
             _javi(lambda n, u: self.ob_izidu(P.INDEKSATOR, n, u, vezava_ix), napaka, nzb is not None)
             if nzb is None:
@@ -1614,7 +1607,7 @@ class Debrid:
         naslov = U.naslov_nzb_guid(ix[0], ix[1], g)
         if not naslov:
             return None, U.NAPAKA_INDEKSATOR
-        nzb, napaka = usenet_nzb(naslov)
+        nzb, napaka = usenet_nzb(naslov, indeksator=ix[0])
         _javi(lambda n, u: self.ob_izidu(P.INDEKSATOR, n, u, vezava), napaka, nzb is not None)
         if nzb is None:
             return None, napaka or U.NAPAKA_INDEKSATOR

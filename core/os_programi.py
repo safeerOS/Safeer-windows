@@ -19,7 +19,7 @@ import subprocess
 import time
 from typing import Dict, List, Optional, Tuple
 
-from core import gostitelj, link_programi, os_oblak_igre, shramba_json, zasebni_webkit
+from core import gostitelj, link_programi, os_oblak_igre, priljubljeno, shramba_json, zasebni_webkit
 
 NAJVEC = 400
 IKONA_VELIKOST = 96
@@ -163,7 +163,7 @@ def oblika_namestitve(pot: str) -> str:
 
 
 class Shramba(shramba_json.Shramba):
-    """os.json: uporaba programov, pripeti programi in nastavitve Safeer OS.
+    """os.json: uporaba programov in nastavitve Safeer OS.
 
     Pisejo jo Safeer OS in Scit v svojem procesu (core/scit_proces.py): zapis samo spremenjenih kljucev pod zaklepom,
     atomsko s fsync (core/shramba_json.py). Prej je vsak zapis zapisal celo kopijo procesa in pokvarjena datoteka je
@@ -177,8 +177,10 @@ class Programi:
     """Vsi programi iz menija; oznaka programa je ime njegovega .desktop vnosa."""
 
     def __init__(self, shramba: Shramba, mape: Optional[List[str]] = None,
-                 namizja: Optional[List[str]] = None) -> None:
+                 namizja: Optional[List[str]] = None, priljubljeni=None) -> None:
         self.shramba = shramba
+        self._priljubljeni = priljubljeni      # klic, ki vrne core/priljubljeno.Priljubljeno (isti kot za plosco Programi)
+        self._razclenjeni: Dict[str, tuple] = {}   # pot -> (mtime_ns, velikost, vnos)
         self._mape = mape
         self._namizja = namizja
         self._vnosi: Dict[str, dict] = {}
@@ -203,7 +205,7 @@ class Programi:
             for ime in imena:
                 if not ime.endswith(".desktop") or ime in najdeni or ime in IZPUSTI:
                     continue
-                podatki = preberi_vnos(os.path.join(mapa, ime), self._namizja)
+                podatki = self._preberi_vnos(os.path.join(mapa, ime))
                 if podatki is None:
                     continue
                 # Isti program dvakrat (sistemsko in Flatpak) je v meniju samo zmeda: prvi obvelja.
@@ -217,11 +219,44 @@ class Programi:
         self._vnosi = najdeni
         return najdeni
 
+    def _preberi_vnos(self, pot: str) -> Optional[dict]:
+        """preberi_vnos s predpomnilnikom po casu in velikosti datoteke (urejanje na mestu ne spremeni mtime mape).
+        Zavrnjenih ne hranimo: TryExec je odvisen od programa, ki se lahko namesti kasneje."""
+        try:
+            st = os.stat(pot)
+        except OSError:
+            return None
+        podpis = (st.st_mtime_ns, st.st_size)
+        prej = self._razclenjeni.get(pot)
+        if prej and prej[0] == podpis:
+            return prej[1]
+        vnos = preberi_vnos(pot, self._namizja)
+        if vnos is not None:
+            self._razclenjeni[pot] = (podpis, vnos)
+        return vnos
+
+    # ------------------------------------------------------------------ pripeti = priljubljeni
+    def _pril(self):
+        if self._priljubljeni is None:
+            shramba = priljubljeno.Priljubljeno(os.path.join(os.path.dirname(self.shramba.pot), "priljubljeno.json"))
+            self._priljubljeni = lambda: shramba
+        return self._priljubljeni()
+
+    def pripeti(self) -> List[str]:
+        """Pripeti na domacem zaslonu so priljubljeni te naprave (»ta:id«). Stari seznam iz os.json se prenese enkrat."""
+        shramba = self._pril()
+        stari = list(self.shramba.get("pripeti", []) or [])
+        for oznaka in stari:
+            shramba.preklopi("program", "ta:" + str(oznaka), True)
+        if stari:
+            self.shramba.set("pripeti", [])
+        return [k[3:] for k in shramba.programi() if k.startswith("ta:")]
+
     def seznam(self, ikone=None) -> List[dict]:
         """Seznam za stran: id, ime, opis, skupina, ikona (file:// ali ''), uporaba, pripet."""
         vnosi = self.preberi()
         uporaba = self.shramba.get("uporaba", {}) or {}
-        pripeti = list(self.shramba.get("pripeti", []) or [])
+        pripeti = set(self.pripeti())
         skriti = set(self.shramba.get("skriti_domov", []) or [])
         izhod = []
         # Isti program v dveh oblikah (npr. paket in Flatpak): obe kartici imata isto ime - oblika pove, katera je katera
@@ -307,12 +342,12 @@ class Programi:
         return ok
 
     def pripni(self, oznaka: str, pripet: bool) -> List[str]:
-        pripeti = [p for p in (self.shramba.get("pripeti", []) or []) if p != oznaka]
-        if pripet and self.pot(oznaka):
-            pripeti.append(oznaka)
-            self.skrij_domov(oznaka, False)      # pripet program je na domacem zaslonu vedno
-        self.shramba.set("pripeti", pripeti[:24])
-        return pripeti
+        self.pripeti()                           # najprej prenos starega seznama
+        if not pripet or self.pot(oznaka):
+            self._pril().preklopi("program", "ta:" + oznaka, bool(pripet))
+            if pripet:
+                self.skrij_domov(oznaka, False)  # pripet program je na domacem zaslonu vedno
+        return self.pripeti()
 
     def skrij_domov(self, oznaka: str, skrij: bool = True) -> List[str]:
         """»Odstrani z zacetnega zaslona«: program ostane v Programih, na domacem ga ni vec (tudi ce je

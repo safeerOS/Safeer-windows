@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from core import os_deskriptorji
+from core import os_deskriptorji, varen_xml
 
 SSDP_GROUP = ("239.255.255.250", 1900)
 ST = "urn:schemas-upnp-org:device:MediaRenderer:1"
@@ -129,7 +129,7 @@ class Zvocnik:
         except urllib.error.HTTPError as exc:
             raw = exc.read(1024 * 1024)
         try:
-            root = ET.fromstring(raw)
+            root = varen_xml.fromstring(raw)
         except ET.ParseError as exc:
             raise DlnaNapaka(f"Neveljaven SOAP odgovor: {exc}") from exc
         fault = root.find(f".//{{{SOAP_NS}}}Fault")
@@ -215,7 +215,7 @@ def _naprava(opis_url: str, izvor_ip: str) -> Zvocnik | None:
     p = urllib.parse.urlsplit(opis_url)
     if p.hostname != izvor_ip:
         return None
-    root = ET.fromstring(_get(opis_url))
+    root = varen_xml.fromstring(_get(opis_url))
     device = root.find(f".//{{{DEVICE_NS}}}device")
     if device is None:
         return None

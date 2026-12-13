@@ -25,10 +25,10 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Callable, Optional
 
 from core import os_deskriptorji
+from core.varen_naslov import odpri_varno
 
 #: Toliko segmentov (po 2 s) je v nasem seznamu - predvajalnik zacne 3 segmente pred koncem.
 OKNO = 12
@@ -181,9 +181,11 @@ def dovoljen(naslov: str) -> bool:
 def _beri(naslov: str, cas: float = 10.0) -> tuple[int, str]:
     if not dovoljen(naslov):
         return 0, ""
-    zahteva = urllib.request.Request(naslov, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/vnd.apple.mpegurl"})
+    # L1, naloga 2: allowlist velja za zacetni naslov; gol urlopen je sledil preusmeritvi
+    # na drug gostitelj ali zasebni naslov. odpri_varno preveri vsak skok z istim allowlistom.
     try:
-        with urllib.request.urlopen(zahteva, timeout=cas) as odgovor:
+        with odpri_varno(naslov, glave={"User-Agent": "Mozilla/5.0", "Accept": "application/vnd.apple.mpegurl"},
+                         timeout=cas, gostitelji=_GOSTITELJI) as odgovor:
             return odgovor.status, odgovor.read(4_000_000).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, ""

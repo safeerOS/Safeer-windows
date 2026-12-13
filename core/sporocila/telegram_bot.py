@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from typing import Callable, Iterable, Optional, Sequence
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from ..varen_url import odpri as urlopen
 
 from .adapter import Adapter, prenesi_url
 from . import priponke as _priponke

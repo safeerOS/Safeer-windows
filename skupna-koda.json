@@ -1,6 +1,6 @@
 {
   "vir": "safeerOS/Safeer-linux",
-  "ref": "bac632ffb313054ae55a39588c9438dd3e1a7251",
+  "ref": "145cf87f100183889a064174467f3eda4606dbcc",
   "skupne": [
     "core/adblock.py",
     "core/bank_guard.py",

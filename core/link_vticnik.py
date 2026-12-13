@@ -63,7 +63,11 @@ class VarnaTls:
         self._cas_pisanja = _KOT_BRANJE
         vticnik.setblocking(False)
         self._zaklep = threading.Lock()      # en klic OpenSSL naenkrat (klic in njegova napaka skupaj)
-        self._pisanje = threading.Lock()     # cel sendall: okvirja dveh niti se ne prepleteta
+        # Prednostna vrata za kratke nujne okvirje (kazalec miske, obvestila): lastnistvo pisanja (_pise) in
+        # cakanje prednostnih pisalcev (_prednost_caka) sta atomsko usklajena pod istim pogojem (1. 12. 2026).
+        self._pisanje_pogoj = threading.Condition()
+        self._pise = False
+        self._prednost_caka = 0
         self._zaprta = False
         #: `sendall` se ni koncal (napaka ali omejitev): zapis TLS je ostal na pol, pisati ne smemo vec.
         self._nedokoncan_zapis = False
@@ -136,9 +140,28 @@ class VarnaTls:
     def recv_into(self, medpomnilnik, koliko: int = 0, zastavice: int = 0) -> int:
         return self._beri(lambda: self._s.recv_into(medpomnilnik, koliko or None))
 
-    def sendall(self, podatki, zastavice: int = 0) -> None:
+    def sendall(self, podatki, zastavice: int = 0, prednost: bool = False) -> None:
         pogled = memoryview(podatki).cast("B")
-        with self._pisanje:
+        with self._pisanje_pogoj:
+            if prednost:
+                self._prednost_caka += 1
+                try:
+                    while self._pise and not self._zaprta:
+                        self._pisanje_pogoj.wait()
+                    if self._zaprta:
+                        raise ConnectionError("vticnica je zaprta")
+                    self._pise = True
+                finally:
+                    self._prednost_caka -= 1
+                    if self._prednost_caka == 0:
+                        self._pisanje_pogoj.notify_all()
+            else:
+                while (self._pise or self._prednost_caka > 0) and not self._zaprta:
+                    self._pisanje_pogoj.wait()
+                if self._zaprta:
+                    raise ConnectionError("vticnica je zaprta")
+                self._pise = True
+        try:
             if self._nedokoncan_zapis:
                 raise ConnectionError("prejsnje pisanje se ni koncalo; povezava ni vec uporabna")
             rok = self._rok(pisanje=True)
@@ -162,6 +185,14 @@ class VarnaTls:
             except BaseException:
                 self._nedokoncan_zapis = True
                 raise
+        finally:
+            with self._pisanje_pogoj:
+                self._pise = False
+                self._pisanje_pogoj.notify_all()
+
+    def sendall_prednostno(self, podatki) -> None:
+        """Prednostni `sendall` za majhne nujne okvirje (kazalec miske): gre pred naslednjim okvirjem slike."""
+        self.sendall(podatki, prednost=True)
 
     def send(self, podatki, zastavice: int = 0) -> int:
         self.sendall(podatki)
@@ -175,6 +206,8 @@ class VarnaTls:
 
     def close(self) -> None:
         self._zaprta = True
+        with self._pisanje_pogoj:
+            self._pisanje_pogoj.notify_all()
         with self._zaklep:
             try:
                 # Nit, ki caka v poll, se zbudi sele ob shutdown; samo close je ne bi zbudil.
@@ -194,6 +227,22 @@ def zavaruj(vticnik):
     if isinstance(vticnik, ssl.SSLSocket):
         return VarnaTls(vticnik)
     return vticnik
+
+
+#: Najvec neposlanih bajtov v jedrnem medpomnilniku TCP, preden poll(POLLOUT) pocaka (TCP_NOTSENT_LOWAT):
+#: polna zica (cwnd) ostane zapolnjena, slika pa ne nakopici 256+ KiB pred majhnim okvirjem kazalca (1. 12. 2026).
+NEPOSLANO_MEJA_B = 32 * 1024
+
+
+def omeji_neposlano(vticnik, bajti: int = NEPOSLANO_MEJA_B) -> None:
+    """Omeji neposlano vrsto v jedru (TCP_NOTSENT_LOWAT): zmanjsa zaostanek kazalca za sliko na isti povezavi."""
+    opcija = getattr(socket, "TCP_NOTSENT_LOWAT", None)
+    if opcija is None:
+        return
+    try:
+        vticnik.setsockopt(socket.IPPROTO_TCP, opcija, max(4096, int(bajti)))
+    except (OSError, AttributeError, ValueError):
+        pass
 
 
 def brez_zamika(vticnik) -> None:

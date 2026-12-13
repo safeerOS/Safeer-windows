@@ -178,10 +178,13 @@ def _osnova(naslov: str) -> str:
 
 
 def _isti_odtis(a: str, b: Optional[str]) -> bool:
-    """Ali sta odtisa enaka (brez razlike v velikosti crk in dvopicjih)."""
+    """Ali sta odtisa enaka (brez razlike v velikosti crk in dvopicjih, casovno varno)."""
+    import hmac
+
     def _n(x) -> str:
         return str(x or "").replace(":", "").strip().lower()
-    return bool(_n(a)) and _n(a) == _n(b)
+    na, nb = _n(a), _n(b)
+    return bool(na) and hmac.compare_digest(na.encode("utf-8"), nb.encode("utf-8"))
 
 
 def _zahteva(url: str, telo: Optional[dict] = None, zeton: Optional[str] = None,
@@ -231,6 +234,8 @@ def poisci_hube_mdns(cas: float = 2.0) -> List[dict]:
             pot = lastnosti.get(b"ws") or lastnosti.get("ws") or POT_WS.encode()
             if isinstance(pot, bytes):
                 pot = pot.decode("utf-8", "replace")
+            if not pot.startswith("/") or any(c in pot for c in "\r\n\x00 \t"):
+                pot = POT_WS
             # Hub s TLS oglasi tls=1; povezava je potem wss/https. Odtis v oglasu je
             # samo informativen - zaupanje vzpostavi seznanitev, ne mDNS.
             tls = lastnosti.get(b"tls") or lastnosti.get("tls") or b""
@@ -512,6 +517,42 @@ QR_POVEZAVA = "https://safeer.si/p#i={qr_id}&s={skrivnost}&f={odtis}&a={naslov}"
 QR_ODTIS_ZNAKOV = 64
 
 
+#: Po toliko izzivih sredisc, ki kode ne poznajo (ugibanje), prijavo opustimo (kot Mobile).
+NAJVEC_NEUSPELIH_IZZIVOV = 20
+
+
+class IzzivKode:
+    """Naprava, ki pokaze 6-mestno kodo, proti ENEMU srediscu (SPAKE2, kot Mobile link/IzzivKode.kt). Koda ne gre po
+    omrezju, niti zgoscena: sredisce mora najprej dokazati, da jo pozna, sele nato naprava dokaze isto."""
+
+    def __init__(self, koda: str, device_id: str, odtis: str):
+        self._spake = spake2.Spake2.odjemalec(koda, device_id, IDENTITETA_HUBA, odtis.encode("utf-8"),
+                                              device_id.encode("utf-8"))
+        self.pb = self._spake.sporocilo()
+        self.preverjeno = False
+        self.neuspeli = 0
+        self._zadnji = ""
+
+    @property
+    def prevec(self) -> bool:
+        return self.neuspeli >= NAJVEC_NEUSPELIH_IZZIVOV
+
+    def odgovor(self, pa: str, ca: str) -> Optional[str]:
+        """cB (hex), ce je `pa` nov in `ca` dokazuje kodo; sicer None."""
+        if not pa or pa == self._zadnji or self.prevec:
+            return None
+        self._zadnji = pa
+        try:
+            cb = self._spake.zakljuci(bytes.fromhex(pa))[1]
+            if self._spake.preveri(bytes.fromhex(ca)):
+                self.preverjeno = True
+                return cb.hex()
+        except ValueError:
+            pass
+        self.neuspeli += 1
+        return None
+
+
 def zacni_qr(ws_naslov: str, device_id: str, ime: str, platforma: str = PLATFORMA,
              koda: Optional[str] = None) -> Optional[dict]:
     """Odpre prijavo s QR kodo. Vrne {"qr_id", "odtis", "skrivnost", "prevzem", "naslov", "povezava", "velja"},
@@ -531,13 +572,19 @@ def zacni_qr(ws_naslov: str, device_id: str, ime: str, platforma: str = PLATFORM
     skrivnost = secrets.token_hex(16)
     prevzem = secrets.token_hex(24)
     # Ista prijava ima se 6-mestno kodo te naprave: kdor nima kamere, jo vpise na napravi v Linku (»Vpiši kodo
-    # z druge naprave«). Hub dobi samo njen SHA-256; dovoli jo lahko samo ze seznanjena naprava, Hub pa omeji
-    # ugibanje (NAJVEC_KODA_NAPAK na minuto). Skrivnost QR ostane dolga - aplikacije na telefonu jo preverjajo.
+    # z druge naprave«). Koda ne gre po omrezju (SPAKE2, IzzivKode); dovoli jo lahko samo ze seznanjena naprava,
+    # Hub pa omeji ugibanje (NAJVEC_KODA_NAPAK na minuto). Skrivnost QR ostane dolga - aplikacije na telefonu jo preverjajo.
     koda_naprave = koda if koda and len(koda) == 6 and koda.isdigit() else "%06d" % secrets.randbelow(1000000)
+    # Najprej odtis potrdila: izziv kode je vezan nanj, zato ga posrednik s svojim potrdilom ne more preposlati.
+    st, _o, videni = link_tls.zahteva(osnova + "/cast/pair/qr/odprto", {})
+    if not videni:
+        return {"napaka": "hub_star"} if st in (404, 405) else None
+    odtis = videni.lower()
+    izziv = IzzivKode(koda_naprave, device_id, odtis)
     koda, odgovor, videni = link_tls.zahteva(osnova + "/cast/pair/qr/start", {
         "device_id": device_id, "name": ime, "platform": platforma,
         "secret_sha256": hashlib.sha256(skrivnost.encode("utf-8")).hexdigest(), "poll_secret": prevzem,
-        "code_sha256": hashlib.sha256(koda_naprave.encode("utf-8")).hexdigest()})
+        "pake_pb": izziv.pb.hex()}, pripeti=odtis)
     if koda == 404 or koda == 405:
         return {"napaka": "hub_star"}
     if _id_zaseden(koda, odgovor):
@@ -550,7 +597,6 @@ def zacni_qr(ws_naslov: str, device_id: str, ime: str, platforma: str = PLATFORM
     qr_id = str(odgovor.get("qr_id", "") or "")
     if not qr_id:
         return None
-    odtis = videni.lower()
     u = urlparse(ws_naslov)
     naslov = "%s:%d" % (u.hostname, u.port or 443)
     # Prijava na lastni Hub (wss://127.0.0.1): v QR gre naslov v domacem omrezju, ki ga sporoci Hub - sicer telefon
@@ -560,6 +606,7 @@ def zacni_qr(ws_naslov: str, device_id: str, ime: str, platforma: str = PLATFORM
         naslov = domaci
     return {
         "qr_id": qr_id, "odtis": odtis, "skrivnost": skrivnost, "koda": koda_naprave, "prevzem": prevzem, "naslov": naslov,
+        "izziv": izziv,
         "povezava": QR_POVEZAVA.format(qr_id=qr_id, skrivnost=skrivnost, odtis=odtis[:QR_ODTIS_ZNAKOV], naslov=naslov),
         "velja": int(odgovor.get("expires_in_seconds", 300) or 300),
     }
@@ -567,18 +614,43 @@ def zacni_qr(ws_naslov: str, device_id: str, ime: str, platforma: str = PLATFORM
 
 def stanje_qr(ws_naslov: str, prijava: dict, device_id: str) -> Tuple[Optional[str], str]:
     """(zeton, "") ko je prijavo dovolil clan Safeer Linka; (None, "caka"), (None, "qr_ne_obstaja")
-    ali (None, "povezava_ni_uspela"). Govorimo samo s potrdilom, ki smo ga videli ob zacetku."""
-    koda, odgovor = _zahteva(_osnova(ws_naslov) + "/cast/pair/qr/status",
-                             {"qr_id": prijava.get("qr_id", ""), "device_id": device_id,
-                              "poll_secret": prijava.get("prevzem", "")}, odtis=prijava.get("odtis"))
+    (None, "hub_star") ali (None, "povezava_ni_uspela"). Govorimo samo s potrdilom, ki smo ga videli ob zacetku."""
+    url = _osnova(ws_naslov) + "/cast/pair/qr/status"
+    telo = {"qr_id": prijava.get("qr_id", ""), "device_id": device_id, "poll_secret": prijava.get("prevzem", "")}
+    koda, odgovor = _zahteva(url, telo, odtis=prijava.get("odtis"))
+    izziv = prijava.get("izziv")
+    if koda == 200 and izziv:
+        # Nekdo vpisuje kodo: sredisce caka le nekaj sekund, zato dokaz posljemo takoj.
+        cb = izziv.odgovor(str(odgovor.get("pake_pa") or ""), str(odgovor.get("pake_ca") or ""))
+        if cb:
+            koda, odgovor = _zahteva(url, dict(telo, pake_cb=cb), odtis=prijava.get("odtis"))
+        elif izziv.prevec:
+            preklici_qr(ws_naslov, prijava, device_id)
+            return None, "qr_ne_obstaja"
     if koda == 404:
         return None, "qr_ne_obstaja"
     if koda != 200:
         return None, "povezava_ni_uspela"
     zeton = odgovor.get("token")
-    if odgovor.get("approved") and isinstance(zeton, str) and zeton:
+    if odgovor.get("approved") and isinstance(zeton, str) and zeton and _zaupa_zetonu(prijava, odgovor):
         return zeton, ""
+    if odgovor.get("approved") and zeton and "qr_dokaz" not in odgovor:
+        return None, "hub_star"     # starejse sredisce brez dokaza: nova koda ne pomaga
     return None, "caka"
+
+
+def _zaupa_zetonu(prijava: dict, odgovor: dict) -> bool:
+    """Lazno sredisce lahko sporoci »odobreno«: verjamemo le z dokazom 6-mestne kode (SPAKE2) ali skrivnosti iz QR."""
+    import hashlib
+    import hmac
+    izziv = prijava.get("izziv")
+    if izziv and izziv.preverjeno:
+        return True
+    skrivnost = str(prijava.get("skrivnost") or "")
+    if not skrivnost:
+        return False
+    dokaz = hmac.new(skrivnost.encode("utf-8"), str(prijava.get("odtis") or "").encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(dokaz.encode(), str(odgovor.get("qr_dokaz") or "").encode("utf-8"))
 
 
 def ima_odprto_kodo(ws_naslov: str) -> Optional[bool]:
@@ -600,7 +672,7 @@ def odobri_kodo(ws_naslov: str, zeton: str, odtis: str, koda: str) -> dict:
     if len(koda) != 6:
         return {"ok": False, "razlog": "qr_ne_obstaja"}
     st, odgovor = _zahteva(_osnova(ws_naslov) + "/cast/pair/qr/approve", {"qr_id": "", "secret": koda},
-                           zeton=zeton, odtis=odtis)
+                           zeton=zeton, odtis=odtis, timeout=12.0)
     if st == 200 and odgovor.get("approved"):
         return {"ok": True, "ime": str(odgovor.get("name") or "")}
     razlog = str(odgovor.get("code") or odgovor.get("koda") or "") if isinstance(odgovor, dict) else ""
@@ -867,6 +939,8 @@ class WsOdjemalec:
         if u.query:
             pot += "?" + u.query
 
+        if any(c in pot for c in "\r\n\x00 \t") or any(c in gostitelj for c in "\r\n\x00 \t"):
+            raise ValueError("Neveljavni znaki v naslovu WebSocket.")
         if varno and not self.odtis:
             raise ConnectionError("Naprava s tem Hubom ni seznanjena (ni odtisa potrdila).")
         s = socket.create_connection((gostitelj, vrata), timeout=self.timeout)
@@ -900,12 +974,33 @@ class WsOdjemalec:
                 s.close()
                 raise ConnectionError("Hub je zaprl povezavo med rokovanjem.")
             glava += kos
-        prva = glava.split(b"\r\n", 1)[0].decode("latin-1")
-        if "101" not in prva:
+            if len(glava) > 16 * 1024:
+                s.close()
+                raise ConnectionError("Odzivne glave Huba so prevelike.")
+        glave_surovo, ostanek = glava.split(b"\r\n\r\n", 1)
+        vrstice = glave_surovo.decode("latin-1").split("\r\n")
+        prva = vrstice[0] if vrstice else ""
+        deli = prva.split(" ", 2)
+        if len(deli) < 2 or not deli[0].startswith("HTTP/") or deli[1] != "101":
             s.close()
             raise ConnectionError(f"Hub je zavrnil povezavo: {prva}")
+        import hashlib
+        import hmac
+        pricakovan = base64.b64encode(
+            hashlib.sha1((kljuc + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+        sprejem = ""
+        for vrstica in vrstice[1:]:
+            if ":" in vrstica:
+                k, v = vrstica.split(":", 1)
+                if k.strip().lower() == "sec-websocket-accept":
+                    sprejem = v.strip()
+                    break
+        if not sprejem or not hmac.compare_digest(sprejem.encode("latin-1"), pricakovan.encode("ascii")):
+            s.close()
+            raise ConnectionError("Neveljaven Sec-WebSocket-Accept pri rokovanju.")
 
-        self._medpomnilnik = glava.split(b"\r\n\r\n", 1)[1]
+        self._medpomnilnik = ostanek
         self._deli = []
         s.settimeout(self.bralni_timeout)
         link_vticnik.brez_zamika(s)
@@ -1542,7 +1637,12 @@ class Povezava:
                     continue
                 if not isinstance(sporocilo, dict) or _predolga_oznaka(sporocilo):
                     continue        # sporocilo Linka je slovar s kratko oznako; drugo ne gre ne zasciti ne programu
-                if sporocilo.get("type") in (link_spremembe.POSNETEK, link_spremembe.SPREMEMBE):
+                tip_surov = sporocilo.get("type")
+                if tip_surov in (link_spremembe.POSNETEK, link_spremembe.SPREMEMBE, "trust.update",
+                                 "pair.code", "pair.invite.ok", "pair.done") and sporocilo.get("sender"):
+                    # Sistemska sporocila posilja samo sredisce (brez sender); naprava jih ne sme podtakniti (PREGLED-136 #6).
+                    continue
+                if tip_surov in (link_spremembe.POSNETEK, link_spremembe.SPREMEMBE):
                     # Seznam naprav: posnetek ali spremembe. Program dobi vedno cel `cast.devices`; ob vrzeli ali dvomu
                     # zahtevamo posnetek, do takrat ostane zadnji pravi seznam.
                     sporocilo, zahtevaj = self._seznam.sprejmi(sporocilo)
@@ -1564,7 +1664,7 @@ class Povezava:
                         break
                     continue
                 if isinstance(sporocilo, dict) and sporocilo.get("type") == "cast.ack" \
-                        and sporocilo.get("error_code") == "ni_virov":
+                        and sporocilo.get("error_code") == "ni_virov" and not sporocilo.get("sender"):
                     # Sredisce nas je overilo, a nima virov za novo napravo (core/link_viri.py): uporabnik to izve.
                     try:
                         from core import link_viri

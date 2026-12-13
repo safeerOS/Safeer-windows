@@ -19,7 +19,6 @@ import math
 import mimetypes
 import os
 import re
-import shutil
 import socket
 import subprocess
 import threading
@@ -35,6 +34,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from . import zakoniti_viri
+from . import varen_xml
+from .varen_naslov import _je_lokalno_ime, _je_zanka, _ni_javen, _povezavni_v4, odpri_varno
 from . import izvirni_jezik
 from . import debrid
 from . import debrid_pravila
@@ -46,6 +47,7 @@ from . import media_servers
 from . import tok_izbira
 from . import os_torrent, os_torrent_tok
 from . import knjiznica_kroga
+from . import os_knjiznica
 from . import watch_providers
 from . import uvoz_seznama
 from . import youtube_racun
@@ -66,6 +68,10 @@ VIDEO = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".mpeg", ".mpg", ".ts"
 IMAGES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 MEDIA_EXT = AUDIO | VIDEO | IMAGES
 MAX_FILES = 500
+#: Koncnice krajevnih datotek: isti nabor kot knjiznica in Datoteke (core/os_knjiznica.py).
+KRAJEVNE_KONCNICE = os_knjiznica.PODPRTE | {".m3u8"}
+#: Kategorije, v katerih so krajevne datoteke (samo tam pove, da niso prikazane vse).
+KATEGORIJE_S_KRAJEVNIMI = ("", "vse", "film", "glasba", "slika")
 #: ID posnetka YouTube (11 znakov).
 YOUTUBE_ID_VZOREC = re.compile(r"^[A-Za-z0-9_-]{11}$")
 MAX_SOURCE_ITEMS = 1500
@@ -74,7 +80,10 @@ MAX_SOURCE_ITEMS = 1500
 MAX_KANALOV_SEZNAMA = 5000
 MAX_DOWNLOAD = 6 * 1024 * 1024
 TRACKING_QUERY = {"fbclid", "gclid", "mc_cid", "mc_eid", "ref", "source"}
-TMDB_API_KEY = os.environ.get("SAFEER_TMDB_API_KEY", "844dba0bfd8f3a4f3799f6130ef9e335")
+# Kljuca TMDB ni v kodi (12. 12. 2026): okolje SAFEER_TMDB_API_KEY ali uporabnikov, shranjen v tmdb-kljuc.json (0600).
+TMDB_KLJUC_OKOLJE = "SAFEER_TMDB_API_KEY"
+TMDB_KLJUC_DATOTEKA = "tmdb-kljuc.json"
+TMDB_KLJUC_VZOREC = re.compile(r"[0-9A-Fa-f]{32}")
 TMDB_API = "https://api.themoviedb.org/3"
 TMDB_IMAGE = "https://image.tmdb.org/t/p"
 
@@ -219,7 +228,15 @@ _VDELANI_PREDVAJALNIKI = ("w.soundcloud.com", "bandcamp.com")
 _ZVOCNE_VRSTE = ("audio/", "application/ogg", "application/x-ogg")
 
 
-def je_neposredni_zvok(url: str, odpri=urllib.request.urlopen, cas: float = 4.0) -> bool:
+def _varno_odpri_zvok(zahteva, timeout: float = 4.0):
+    """Privzeti odpiralec za je_neposredni_zvok (L1, naloga 2): zacetna shema je ze omejena
+    na http/https, gol urlopen pa je sledil preusmeritvi na http, zasebni naslov ali
+    localhost. Zdaj samo https ali http na javnega gostitelja, vsaka preusmeritev posebej."""
+    return odpri_varno(zahteva.full_url, glave=dict(zahteva.header_items()), timeout=timeout,
+                       dovoli_http=True, dovoli_domace=None)
+
+
+def je_neposredni_zvok(url: str, odpri=None, cas: float = 4.0) -> bool:
     """Ali je http(s) naslov res zvočni tok (Jamendo, Icecast radio), ne spletna stran ali vdelava.
 
     Končnica .mp3/.ogg ... zadostuje. Brez nje vprašamo strežnik le za glavo (Range 0-0, telo se
@@ -235,6 +252,7 @@ def je_neposredni_zvok(url: str, odpri=urllib.request.urlopen, cas: float = 4.0)
         return False
     if Path(pot).suffix in AUDIO:
         return True
+    odpri = odpri or _varno_odpri_zvok
     try:
         zahteva = urllib.request.Request(url, headers={"User-Agent": "SafeerOS/1.0", "Range": "bytes=0-0",
                                                        "Icy-MetaData": "0"})
@@ -645,6 +663,13 @@ def _items_from_json(data: Any, base: str, source_id: str, source_name: str,
 
 NA_STRAN = 24  # kartic na stran v Medijskem centru
 
+
+def _po_zvrsti(vnosi: list, zvrst: str) -> list:
+    """Vnosi z navedeno glasbeno zvrstjo (zakoniti_viri.GLASBENE_ZVRSTI)."""
+    ime_z, oznaka_j, oznaka_r = zakoniti_viri.GLASBENE_ZVRSTI[zvrst]
+    iskane = {x.casefold() for x in (ime_z, oznaka_j, oznaka_r, zvrst) if x}
+    return [item for item in vnosi if any(z in str(item.get("zanri") or "").casefold() for z in iskane)]
+
 class _MediaHTMLParser(HTMLParser):
     def __init__(self, base: str, source_id: str, source_name: str):
         super().__init__(convert_charrefs=True)
@@ -1042,7 +1067,7 @@ def _parse_pls(text: str, base: str, source_id: str, source_name: str) -> list[d
 
 def _parse_xml(text: str, base: str, source_id: str, source_name: str) -> list[dict]:
     try:
-        root = ET.fromstring(text)
+        root = varen_xml.fromstring(text)
     except ET.ParseError:
         return []
     out = []
@@ -1448,31 +1473,21 @@ def _naslovi_skoka(gostitelj: str, vrata: int) -> list[str]:
     return izid
 
 
-def _ni_javen(naslov: str) -> bool:
-    """Naslov, ki ni javen (zasebni, zanka, povezavno-lokalni, CGNAT, rezervirani ...); ::ffff:a.b.c.d kot IPv4."""
-    try:
-        ip = ipaddress.ip_address(naslov.split("%", 1)[0])
-    except ValueError:
-        return True
-    ip = getattr(ip, "ipv4_mapped", None) or ip
-    return not ip.is_global
-
-
-def _domace_ime(gostitelj: str) -> bool:
-    g = (gostitelj or "").lower()
-    return g == "localhost" or g.endswith((".local", ".lan", ".home.arpa"))
-
-
 def _pripni(req, gostitelj: str, vrata: int) -> list[str]:
     """Razresi ime skoka enkrat in si zapomni naslove (povezava gre samo nanje) ter ali je skok v domacem omrezju."""
     naslovi = _naslovi_skoka(gostitelj, vrata)
     req._safeer_pripeto = (gostitelj.lower(), vrata, naslovi)
-    req._safeer_domace = _domace_ime(gostitelj) or (bool(naslovi) and all(_ni_javen(n) for n in naslovi))
+    req._safeer_domace = _je_lokalno_ime(gostitelj) or (bool(naslovi) and all(_ni_javen(n) for n in naslovi))
     return naslovi
 
 
 def _privzeta_vrata(deli) -> int:
     return deli.port or (443 if deli.scheme == "https" else 80)
+
+
+def _odstotno_ime(gostitelj: str) -> bool:
+    """urllib %XX v imenu odkodira: povezal bi se na drugo ime od preverjenega."""
+    return "%" in gostitelj and ":" not in gostitelj
 
 
 class PreverjenSkok(urllib.request.HTTPRedirectHandler):
@@ -1493,14 +1508,25 @@ class PreverjenSkok(urllib.request.HTTPRedirectHandler):
         star_domace = getattr(req, "_safeer_domace", None)
         if star_domace is None:
             star_domace = media_servers.je_domace_omrezje(star.hostname or "")
+        try:
+            vrata = _privzeta_vrata(nov)    # neveljavna vrata sprozijo ValueError
+        except ValueError:
+            raise urllib.error.HTTPError(req.full_url, code, "preusmeritev na neveljaven naslov", headers, fp) from None
+        if nov.username or nov.password or _odstotno_ime(nov.hostname):
+            raise urllib.error.HTTPError(req.full_url, code, "preusmeritev na neveljaven naslov", headers, fp)
         izid = super().redirect_request(req, fp, code, msg, headers, newurl)
         if izid is None:
             return None
         try:
-            naslovi = _pripni(izid, nov.hostname, _privzeta_vrata(nov))
+            naslovi = _pripni(izid, nov.hostname, vrata)
         except (OSError, UnicodeError) as e:
             raise urllib.error.URLError(e) from None
-        if not star_domace and (_domace_ime(nov.hostname) or any(_ni_javen(n) for n in naslovi)):
+        # Kot varen_naslov (V4): 169.254 nikoli, ta racunalnik samo s skoka, ki je ze na njem.
+        if any(_povezavni_v4(n) for n in naslovi) or (
+                not any(_je_zanka(n) for n in (star.hostname or "", *getattr(req, "_safeer_pripeto", ("", 0, []))[2]))
+                and any(_je_zanka(n) for n in (nov.hostname, *naslovi))):
+            raise urllib.error.HTTPError(req.full_url, code, "preusmeritev na ta racunalnik", headers, fp)
+        if not star_domace and (_je_lokalno_ime(nov.hostname) or any(_ni_javen(n) for n in naslovi)):
             raise urllib.error.HTTPError(req.full_url, code, "preusmeritev v domace omrezje", headers, fp)
         return izid
 
@@ -1524,17 +1550,24 @@ def _pripeta_povezava(osnova, req):
     deli = urllib.parse.urlsplit(req.full_url)
     gostitelj, vrata = (deli.hostname or "").lower(), _privzeta_vrata(deli)
     pripeto = getattr(req, "_safeer_pripeto", None)
+    if _odstotno_ime(gostitelj) or _povezavni_v4(gostitelj):
+        raise urllib.error.URLError("naslov ni dovoljen")
+    posrednik = req.has_proxy() or getattr(req, "_tunnel_host", None)
     if pripeto is None and gostitelj and req.host == deli.netloc:
         try:
             _pripni(req, gostitelj, vrata)
         except (OSError, UnicodeError) as e:
             raise urllib.error.URLError(e) from None
         pripeto = req._safeer_pripeto
+        if any(_povezavni_v4(n) for n in pripeto[2]):
+            raise urllib.error.URLError("naslov se razresi v povezavno-lokalni naslov")
 
     class Povezava(osnova):
         def __init__(self, *a, **k):
             super().__init__(*a, **k)
-            if pripeto and (str(self.host).lower(), self.port) == pripeto[:2]:
+            if pripeto and not posrednik:
+                if (str(self.host).lower(), self.port) != pripeto[:2]:
+                    raise urllib.error.URLError("povezava ni na preverjenega gostitelja")
                 self._create_connection = _odpiralec_naslovov(pripeto[2])
     return Povezava
 
@@ -1559,6 +1592,9 @@ class MediaCenter:
         self._lock = threading.RLock()
         self._tokovi_odgovor = threading.local()   # .vsi: ali so ob zadnjem vprasanju po tokovih odgovorili vsi dodatki
         self._tmdb_cache: dict[str, tuple[float, dict]] = {}
+        #: pot -> ((mtime_ns, velikost), vnos): oznake in naslovnice beremo samo za nove ali spremenjene datoteke.
+        self._oznake_datotek: dict[str, tuple] = {}
+        self._krajevnih = 0
         self._predpomnilnika_pociscena = time.time()
         self._dynamic_items: dict[str, dict] = {}
         #: koren dodatka -> ali je zaseben (manifest behaviorHints.adult); velja do konca tega zagona.
@@ -5459,7 +5495,41 @@ class MediaCenter:
                 "rezultati": results}
 
     def _local_items(self) -> list[dict]:
-        items = []
+        """Krajevne datoteke, najnovejse prve, najvec MAX_FILES; koliko jih je v resnici, ostane v _krajevnih."""
+        custom = [Path(value) for value in self._load().get("lokalne_mape", []) if isinstance(value, str)]
+        najdene: dict[str, tuple[int, int, Path]] = {}
+        for root in dict.fromkeys(self.roots + custom):
+            if not root.is_dir():
+                continue
+            for base, dirs, files in os.walk(root):
+                dirs[:] = sorted(name for name in dirs if not name.startswith("."))
+                for filename in files:
+                    path = Path(base) / filename
+                    ext = path.suffix.lower()
+                    if ext not in KRAJEVNE_KONCNICE and ext != ".iso" and filename.upper() != "VIDEO_TS.IFO":
+                        continue
+                    try:
+                        st = path.stat()
+                    except OSError:
+                        continue
+                    najdene[str(path)] = (st.st_mtime_ns, st.st_size, path)
+        items, staro, novo, vseh = [], self._oznake_datotek, {}, len(najdene)
+        for kljuc, (mtime, velikost, path) in sorted(najdene.items(), key=lambda v: (-v[1][0], v[0])):
+            if len(items) >= MAX_FILES:
+                break
+            prej = staro.get(kljuc)
+            item = prej[1] if prej and prej[0] == (mtime, velikost) else self._krajevni_vnos(path, mtime // 10 ** 9)
+            novo[kljuc] = ((mtime, velikost), item)
+            if item:
+                items.append(dict(item))
+            else:
+                vseh -= 1
+        # Zamenjava celega slovarja: katalog tece tudi v nitih v ozadju.
+        self._oznake_datotek = novo
+        self._krajevnih = vseh
+        return items
+
+    def _krajevni_vnos(self, path: Path, modified: int) -> Optional[dict]:
         def tag_value(tags, *keys):
             for key in keys:
                 value = tags.get(key) if tags else None
@@ -5471,72 +5541,57 @@ class MediaCenter:
                 if value:
                     return str(value)
             return ""
-        custom = [Path(value) for value in self._load().get("lokalne_mape", []) if isinstance(value, str)]
-        for root in dict.fromkeys(self.roots + custom):
-            if not root.is_dir():
-                continue
-            for base, dirs, files in os.walk(root):
-                dirs[:] = [name for name in dirs if not name.startswith(".")][:80]
-                for filename in files:
-                    path = Path(base) / filename
-                    if path.suffix.lower() == ".iso" or filename.upper() == "VIDEO_TS.IFO":
-                        # DVD brez zaščite (slika ISO z VIDEO_TS ali mapa diska) je film; predvaja LibVLC.
-                        dvd = _dvd_item(path)
-                        if dvd:
-                            items.append(dvd)
-                        if len(items) >= MAX_FILES:
-                            return items
-                        continue
-                    if path.suffix.lower() not in MEDIA_EXT:
-                        continue
-                    try:
-                        modified = int(path.stat().st_mtime)
-                    except OSError:
-                        continue
-                    ext = path.suffix.lower()
-                    kind = "glasba" if ext in AUDIO else "slika" if ext in IMAGES else "film"
-                    title, artist, album, year, image = path.stem, "", "", 0, ""
-                    if ext in AUDIO:
-                        try:
-                            import base64
-                            from mutagen import File as MutagenFile
-                            audio = MutagenFile(str(path), easy=True) or {}
-                            artist = tag_value(audio, "artist", "albumartist", "TPE1", "TPE2", "ARTIST")
-                            album = tag_value(audio, "album", "TALB", "ALBUM")
-                            title = tag_value(audio, "title", "TIT2", "TITLE") or path.stem
-                            date_tag = tag_value(audio, "date", "year", "TDRC", "TYER", "DATE")
-                            match = re.match(r"\d{4}", date_tag)
-                            year = int(match.group()) if match else 0
-                            raw = MutagenFile(str(path))
-                            pictures = getattr(raw, "pictures", None)
-                            cover = pictures[0].data if pictures else None
-                            cover_type = pictures[0].mime if pictures else "image/jpeg"
-                            if not cover and getattr(raw, "tags", None):
-                                apic = next((value for value in raw.tags.values()
-                                             if value.__class__.__name__ == "APIC"), None)
-                                if apic:
-                                    cover, cover_type = apic.data, apic.mime
-                                if not cover:
-                                    picture_data = raw.tags.get("metadata_block_picture")
-                                    if picture_data:
-                                        from mutagen.flac import Picture
-                                        picture = Picture(base64.b64decode(picture_data[0]))
-                                        cover, cover_type = picture.data, picture.mime
-                            if cover:
-                                if len(cover) <= 1500 * 1024:
-                                    image = "data:%s;base64,%s" % (cover_type or "image/jpeg", base64.b64encode(cover).decode("ascii"))
-                        except Exception:
-                            pass
-                    found = _item(title, path.as_uri(), base=path.as_uri(), source_id="lokalno",
-                                  source_name="Ta računalnik", kind=kind, artist=artist,
-                                  image=image, year=year, description=str(path))
-                    if found:
-                        found.update({"pot": str(path), "cas": modified, "mime": mimetypes.guess_type(str(path))[0] or "",
-                                      "album": album, "skupina": album or artist})
-                        items.append(found)
-                    if len(items) >= MAX_FILES:
-                        return items
-        return items
+        ext = path.suffix.lower()
+        if ext == ".iso" or path.name.upper() == "VIDEO_TS.IFO":
+            # DVD brez zascite (slika ISO z VIDEO_TS ali mapa diska) je film; predvaja LibVLC.
+            return _dvd_item(path)
+        kind = "glasba" if ext in os_knjiznica.GLASBA else "slika" if ext in os_knjiznica.SLIKE else "film"
+        title, artist, album, year, image, zvrst = path.stem, "", "", 0, "", ""
+        if kind == "glasba":
+            try:
+                import base64
+                from mutagen import File as MutagenFile
+                audio = MutagenFile(str(path), easy=True) or {}
+                artist = tag_value(audio, "artist", "albumartist", "TPE1", "TPE2", "ARTIST")
+                album = tag_value(audio, "album", "TALB", "ALBUM")
+                zvrst = tag_value(audio, "genre", "TCON", "GENRE")
+                title = tag_value(audio, "title", "TIT2", "TITLE") or path.stem
+                date_tag = tag_value(audio, "date", "year", "TDRC", "TYER", "DATE")
+                match = re.match(r"\d{4}", date_tag)
+                year = int(match.group()) if match else 0
+                raw = MutagenFile(str(path))
+                pictures = getattr(raw, "pictures", None)
+                cover = pictures[0].data if pictures else None
+                cover_type = pictures[0].mime if pictures else "image/jpeg"
+                if not cover and getattr(raw, "tags", None):
+                    apic = next((value for value in raw.tags.values()
+                                 if value.__class__.__name__ == "APIC"), None)
+                    if apic:
+                        cover, cover_type = apic.data, apic.mime
+                    if not cover:
+                        picture_data = raw.tags.get("metadata_block_picture")
+                        if picture_data:
+                            from mutagen.flac import Picture
+                            picture = Picture(base64.b64decode(picture_data[0]))
+                            cover, cover_type = picture.data, picture.mime
+                if cover:
+                    if len(cover) <= 1500 * 1024:
+                        image = "data:%s;base64,%s" % (cover_type or "image/jpeg", base64.b64encode(cover).decode("ascii"))
+            except Exception as e:  # noqa: BLE001 - pokvarjene oznake: datoteka ostane na seznamu brez njih
+                logging.debug("oznake datoteke niso berljive: %s", type(e).__name__)
+        found = _item(title, path.as_uri(), base=path.as_uri(), source_id="lokalno",
+                      source_name="Ta računalnik", kind=kind, artist=artist,
+                      image=image, year=year, description=str(path))
+        if found:
+            found.update({"pot": str(path), "cas": modified, "mime": mimetypes.guess_type(str(path))[0] or "",
+                          "album": album, "skupina": album or artist, "zanri": zvrst})
+        return found
+
+    def _rez_krajevnih(self) -> dict:
+        """Ko krajevnih datotek ne pokazemo vseh, stran to pove."""
+        if self._krajevnih <= MAX_FILES:
+            return {}
+        return {"prikazanih": MAX_FILES, "vseh": self._krajevnih}
 
     def add_local_root(self, value: str) -> dict:
         raw = _text(value, 1024)
@@ -5599,9 +5654,60 @@ class MediaCenter:
                 result.append((source, parsed, host))
         return result
 
+    def tmdb_kljuc(self) -> str:
+        """Okolje ima prednost pred uporabnikovim shranjenim kljucem; brez obeh prazen niz (zahteve ne gradimo)."""
+        iz_okolja = os.environ.get(TMDB_KLJUC_OKOLJE, "").strip()
+        if iz_okolja:
+            return iz_okolja
+        shranjen = shramba_json.preberi_slovar(str(self.config_dir / TMDB_KLJUC_DATOTEKA)) or {}
+        kljuc = shranjen.get("kljuc")
+        return kljuc if isinstance(kljuc, str) and TMDB_KLJUC_VZOREC.fullmatch(kljuc) else ""
+
+    def tmdb_stanje(self) -> dict:
+        """Samo ali je kljuc nastavljen in ali je iz okolja - vrednosti ne dobi nihce."""
+        return {"nastavljen": bool(self.tmdb_kljuc()), "okolje": bool(os.environ.get(TMDB_KLJUC_OKOLJE, "").strip())}
+
+    def tmdb_shrani(self, vnos: Any) -> dict:
+        """Preveri (en klic) in shrani uporabnikov kljuc TMDB. Odgovor je samo koda; izjeme z naslovom (api_key je v
+        poizvedbi) ne gredo ven. Shrani se samo, ce je TMDB kljuc potrdil."""
+        kljuc = vnos.strip() if isinstance(vnos, str) else ""
+        if not TMDB_KLJUC_VZOREC.fullmatch(kljuc):
+            return {"ok": False, "koda": "n_oblika", "stanje": self.tmdb_stanje()}
+        try:
+            with odpri_varno(TMDB_API + "/configuration?" + urllib.parse.urlencode({"api_key": kljuc}),
+                             glave={"User-Agent": "SafeerOS/1.0", "Accept": "application/json"}, timeout=10) as odgovor:
+                odgovor.read(4096)
+        except urllib.error.HTTPError as e:
+            koda = "ne_velja" if e.code in (401, 403) else "omrezje"
+            return {"ok": False, "koda": koda, "stanje": self.tmdb_stanje()}
+        except Exception:  # noqa: BLE001 - besedilo izjeme bi lahko nosilo naslov s kljucem
+            return {"ok": False, "koda": "omrezje", "stanje": self.tmdb_stanje()}
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        shramba_json.zapisi_atomsko(self.config_dir / TMDB_KLJUC_DATOTEKA, {"kljuc": kljuc})
+        self._tmdb_spremenjen()
+        return {"ok": True, "koda": "shranjen", "stanje": self.tmdb_stanje()}
+
+    def tmdb_odstrani(self) -> dict:
+        try:
+            (self.config_dir / TMDB_KLJUC_DATOTEKA).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return {"ok": False, "koda": "napaka", "stanje": self.tmdb_stanje()}
+        self._tmdb_spremenjen()
+        return {"ok": True, "koda": "odstranjen", "stanje": self.tmdb_stanje()}
+
+    def _tmdb_spremenjen(self) -> None:
+        """Drug kljuc ali brez njega: predpomnjeni odgovori in shranjeni pogledi kataloga se ne smejo vec kazati."""
+        self._tmdb_cache.clear()
+        self.ozastari_predpomnilnik()
+
     def _tmdb(self, endpoint: str, params: Optional[dict] = None) -> dict:
+        kljuc = self.tmdb_kljuc()
+        if not kljuc:
+            raise OSError("tmdb: ni kljuca")      # klicatelji ujamejo izjemo; zahteve brez kljuca ni
         query = dict(params or {})
-        query.update({"api_key": TMDB_API_KEY, "language": "sl-SI", "include_adult": "false"})
+        query.update({"api_key": kljuc, "language": "sl-SI", "include_adult": "false"})
         url = TMDB_API + endpoint + "?" + urllib.parse.urlencode(query)
         cached = self._tmdb_cache.get(url)
         if cached and time.time() - cached[0] < 2 * 60 * 60:
@@ -5615,9 +5721,11 @@ class MediaCenter:
             self._tmdb_cache[url] = (float(na_disku["cas"]), na_disku["podatki"])
             if time.time() - float(na_disku["cas"]) < 2 * 60 * 60:
                 return na_disku["podatki"]
-        request = urllib.request.Request(url, headers={"User-Agent": "SafeerOS/1.0", "Accept": "application/json"})
+        # L1, naloga 2: fiksen https://api.themoviedb.org/3, kljuc v poizvedbi; gol urlopen
+        # je sledil preusmeritvi na zasebni naslov. Zdaj skozi skupni preverjevalnik.
         try:
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with odpri_varno(url, glave={"User-Agent": "SafeerOS/1.0", "Accept": "application/json"},
+                             timeout=10) as response:
                 payload = response.read(MAX_DOWNLOAD)
             data = json.loads(payload.decode("utf-8"))
         except (OSError, ValueError):
@@ -5645,11 +5753,15 @@ class MediaCenter:
         cached = self._tmdb_cache.get(key)
         if cached and time.time() - cached[0] < 7 * 24 * 60 * 60:
             return cached[1]
-        query = urllib.parse.urlencode({"api_key": TMDB_API_KEY, "language": locale})
-        request = urllib.request.Request(TMDB_API + "/watch/providers/regions?" + query,
-                                         headers={"User-Agent": "SafeerOS/1.0", "Accept": "application/json"})
+        kljuc = self.tmdb_kljuc()
+        if not kljuc:
+            return cached[1] if cached else {"regions": []}
+        query = urllib.parse.urlencode({"api_key": kljuc, "language": locale})
+        # L1, naloga 2: kot _tmdb - fiksen https, preusmeritev zdaj preveri odpri_varno.
         try:
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with odpri_varno(TMDB_API + "/watch/providers/regions?" + query,
+                             glave={"User-Agent": "SafeerOS/1.0", "Accept": "application/json"},
+                             timeout=10) as response:
                 data = json.loads(response.read(MAX_DOWNLOAD).decode("utf-8"))
             rows = data.get("results", []) if isinstance(data, dict) else []
             regions = [{"code": str(row.get("iso_3166_1") or "").upper(),
@@ -5977,6 +6089,8 @@ class MediaCenter:
             # Samo ta naprava: brez omrezja in brez cakanja na spletne kataloge.
             page_num = max(1, int(page or 1))
             local = [item for item in self._local_items() if (kind in ("", "vse") or item.get("vrsta") == kind)]
+            if kind in ("glasba", "radio") and _text(genre, 20) in zakoniti_viri.GLASBENE_ZVRSTI:
+                local = _po_zvrsti(local, _text(genre, 20))
             needle = _text(query, 120).casefold()
             if needle:
                 local = [item for item in local if needle in " ".join(
@@ -5986,17 +6100,22 @@ class MediaCenter:
                 if shown.get("id"):
                     self._dynamic_items.setdefault(shown["id"], shown)
             return {"vnosi": merged, "viri": self.vidni_viri(), "skupaj": len(merged), "stran": 1,
-                    "skupaj_strani": 1, "mape": [str(path) for path in self.roots]}
+                    "skupaj_strani": 1, "mape": [str(path) for path in self.roots],
+                    "krajevno": self._rez_krajevnih() if kind in KATEGORIJE_S_KRAJEVNIMI else {}}
         if kind == self.ZASEBNO:
             return self._catalog_zasebno(query, page, razvrsti, izklopljeni)
         with self._lock:
             data = self._load()
         page_num = max(1, int(page or 1))
-        local = [item for item in self._local_items() if (kind in ("", "vse") or item.get("vrsta") == kind)] if page_num == 1 else []
-        remote = [_series_catalog_card(item) for item in self._vnosi_virov(data, kind)] if page_num == 1 else []
         glasbena = kind in ("glasba", "radio") and _text(genre, 20) in zakoniti_viri.GLASBENE_ZVRSTI
         embed_ids = {str(provider.get("id") or host) for provider, _parsed, host in self._embed_viri(data)}
         tmdb_izklopljen = bool(embed_ids) and embed_ids <= izklopljeni
+        # Ko strani deli TMDB, so krajevne samo na prvi; sicer strani reze spodnji seznam, zato morajo biti na vsaki.
+        vsaka_stran = page_num == 1 or tmdb_izklopljen or not embed_ids or kind not in ("", "vse", "film", "serija")
+        remote = [_series_catalog_card(item) for item in self._vnosi_virov(data, kind)] if vsaka_stran else []
+        local = []
+        if vsaka_stran:
+            local = [item for item in self._local_items() if (kind in ("", "vse") or item.get("vrsta") == kind)]
         # Javni katalogi imajo svoj 30-minutni cache in se napake posameznega API-ja
         # ne smejo prenesti v glavni katalog.
         configured_hosts = [str(source.get("url") or "") for source in data.get("viri", [])
@@ -6031,7 +6150,7 @@ class MediaCenter:
         lawful = list(izid(nit_javni, []) or [])
         if glasbena:
             # Pri zvrsti pokazemo samo zadetke te zvrsti, ne tudi krajevnih datotek in osebnih virov.
-            local, remote = [], []
+            local, remote = _po_zvrsti(local, _text(genre, 20)), []
         if drzava_radia and kind == "radio":
             # Izbrana drzava radia: samo postaje, za katere vemo, da so iz nje (osebni viri drzave ne povejo).
             local, remote = [], []
@@ -6054,9 +6173,7 @@ class MediaCenter:
             personal = []
         if glasbena:
             # Tudi na osebnih streznikih (Kodi, Funkwhale, DLNA ...) po zvrsti, ce jo vnos navaja.
-            ime_z, oznaka_j, oznaka_r = zakoniti_viri.GLASBENE_ZVRSTI[_text(genre, 20)]
-            iskane = {x.casefold() for x in (ime_z, oznaka_j, oznaka_r, _text(genre, 20)) if x}
-            personal = [item for item in personal if any(z in str(item.get("zanri") or "").casefold() for z in iskane)]
+            personal = _po_zvrsti(personal, _text(genre, 20))
         if kind not in ("", "vse"):
             personal = [item for item in personal if item.get("vrsta") == kind]
         # Vsak vnos mora imeti oznako vira, sicer ga uporabnik ne more zacasno izklopiti
@@ -6149,7 +6266,8 @@ class MediaCenter:
             "skupaj": len(merged),
             "stran": page_num,
             "skupaj_strani": total_pages,
-            "mape": [str(path) for path in self.roots]
+            "mape": [str(path) for path in self.roots],
+            "krajevno": self._rez_krajevnih() if kind in KATEGORIJE_S_KRAJEVNIMI else {}
         }
 
     def _catalog_zasebno(self, query: str, page: int, razvrsti: str, izklopljeni: set) -> dict:
@@ -6972,22 +7090,33 @@ def katalog() -> dict:
 def odpri(pot: str) -> bool:
     """Odpri lokalno datoteko v sistemskem predvajalniku (Linux združljivost)."""
     path = Path(str(pot)).expanduser()
-    if not path.is_file() or path.suffix.lower() not in MEDIA_EXT:
+    if not path.is_file() or path.suffix.lower() not in MEDIA_EXT | KRAJEVNE_KONCNICE:
         return False
+    # Odpiralnik se razresi v absolutno pot po PATH (core/gostitelj.orodje; v Flatpaku ovoj na gostitelju):
+    # gole ime bi varuh/Popen iskala po svojem PATH. `gio open` dobi locilo `--` (podpira ga), xdg-open ne.
+    pot = os.path.abspath(path)           # brez resolve(): simbolna povezava ohrani ime in koncnico
     try:
-        from core import varuh_procesov, zasebni_webkit      # sistemski predvajalnik brez nasih zasebnih poti v okolju
-        for ukaz in (["gio", "open", str(path)], ["xdg-open", str(path)]):
-            if shutil.which(ukaz[0]) is None:
-                continue
+        from core import gostitelj as _gost, varuh_procesov, zasebni_webkit  # sistemski predvajalnik brez nasih zasebnih poti v okolju
+        ukazi = []
+        odpiralnik = _gost.orodje("gio")
+        if odpiralnik:
+            ukazi.append([odpiralnik, "open", "--", pot])
+        odpiralnik = _gost.orodje("xdg-open")
+        if odpiralnik:
+            ukazi.append([odpiralnik, pot])
+        zadnji = ukazi[-1] if ukazi else None
+        for ukaz in ukazi:
             try:
                 pid = varuh_procesov.zazeni_program(ukaz, zasebni_webkit.okolje_za_zunanje())
                 if pid:
                     return True
             except Exception:
                 pass
-        if zasebni_webkit.odpri_privzeto(str(path)):      # v procesu (Gio), xdg-open je rezerva
+        if zasebni_webkit.odpri_privzeto(pot):      # v procesu (Gio), xdg-open je rezerva
             return True
-        subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL,
+        if zadnji is None:
+            return False
+        subprocess.Popen(zadnji, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True, env=zasebni_webkit.okolje_za_zunanje())
         return True
     except OSError:
@@ -6995,9 +7124,13 @@ def odpri(pot: str) -> bool:
 
 
 def _playerctl(*args: str) -> str:
+    from core import gostitelj as _gost
+    pot = _gost.orodje("playerctl")
+    if pot is None:
+        return ""
     try:
         # Svojega predvajalnika (core/os_mpris.py) tu ne beremo: to je pogled na DRUGE predvajalnike v sistemu.
-        result = subprocess.run(["playerctl", "--ignore-player=safeer", *args], capture_output=True, text=True,
+        result = subprocess.run([pot, "--ignore-player=safeer", *args], capture_output=True, text=True,
                                 timeout=1.5, check=False)
         return result.stdout.strip() if result.returncode == 0 else ""
     except (OSError, subprocess.TimeoutExpired):
@@ -7031,6 +7164,10 @@ def ukaz(ime: str) -> bool:
     if not command:
         return False
     try:
-        return subprocess.run(["playerctl", "--ignore-player=safeer", command], timeout=1.5, check=False).returncode == 0
+        from core import gostitelj as _gost
+        pot = _gost.orodje("playerctl")
+        if pot is None:
+            return False
+        return subprocess.run([pot, "--ignore-player=safeer", command], timeout=1.5, check=False).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False

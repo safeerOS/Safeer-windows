@@ -27,7 +27,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from typing import Optional
 
-from core import skrivni_dodatki
+from core import skrivni_dodatki, varen_xml
 
 
 #: Vrste osebnih streznikov, ki jih zna Medijski center.
@@ -93,7 +93,9 @@ def je_domace_omrezje(host: str) -> bool:
             return False
     # ::ffff:8.8.8.8 je javni IPv4; Python pred 3.12.4 ga steje za zasebnega (CVE-2024-4032).
     naslovi = [getattr(a, "ipv4_mapped", None) or a for a in naslovi]
-    return bool(naslovi) and all(a.is_private or a.is_loopback or a.is_link_local for a in naslovi)
+    # 169.254.x je za Python tudi »zaseben«: izrecno ven (metapodatkovni naslov 169.254.169.254).
+    return bool(naslovi) and all((a.is_private or a.is_loopback or a.is_link_local)
+                                 and not (a.version == 4 and a.is_link_local) for a in naslovi)
 
 
 def dovoljen_naslov(url: str) -> bool:
@@ -443,7 +445,7 @@ def odkrij_dlna(cas: float = 3.0) -> list[dict]:
 
 
 def _dlna_opis(lokacija: str) -> dict:
-    koren = ET.fromstring(_request(lokacija))
+    koren = varen_xml.fromstring(_request(lokacija))
     naprava = koren.find(_UPNP + "device")
     if naprava is None:
         raise ValueError("To ni UPnP naprava.")
@@ -462,11 +464,11 @@ def _dlna_browse(nadzor: str, objekt: str) -> ET.Element:
             '<ObjectID>%s</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag><Filter>*</Filter>'
             '<StartingIndex>0</StartingIndex><RequestedCount>500</RequestedCount><SortCriteria></SortCriteria>'
             '</u:Browse></s:Body></s:Envelope>') % objekt.replace("&", "&amp;").replace("<", "&lt;")
-    odgovor = ET.fromstring(_request(nadzor, {"Content-Type": 'text/xml; charset="utf-8"',
+    odgovor = varen_xml.fromstring(_request(nadzor, {"Content-Type": 'text/xml; charset="utf-8"',
                                               "SOAPAction": '"urn:schemas-upnp-org:service:ContentDirectory:1#Browse"'},
                                      raw=telo.encode()))
     rezultat = odgovor.find(".//Result")
-    return ET.fromstring(rezultat.text or "<DIDL-Lite/>") if rezultat is not None else ET.fromstring("<DIDL-Lite/>")
+    return varen_xml.fromstring(rezultat.text or "<DIDL-Lite/>") if rezultat is not None else varen_xml.fromstring("<DIDL-Lite/>")
 
 
 def _dlna_items(base: str, server: dict) -> list[dict]:
@@ -663,12 +665,12 @@ def _navidrome_items(base: str, server: dict, secret: str, query: str) -> list[d
 
 def _plex_items(base: str, server: dict, token: str) -> list[dict]:
     headers = {"X-Plex-Token": token, "X-Plex-Client-Identifier": "safeer-os"}
-    sections = ET.fromstring(_request(_url(base, "/library/sections"), headers))
+    sections = varen_xml.fromstring(_request(_url(base, "/library/sections"), headers))
     result = []
     for section in sections.findall("Directory"):
         key = section.get("key")
         if not key: continue
-        root = ET.fromstring(_request(_url(base, "/library/sections/%s/all" % urllib.parse.quote(key, safe=""),
+        root = varen_xml.fromstring(_request(_url(base, "/library/sections/%s/all" % urllib.parse.quote(key, safe=""),
                                                    {"type": "1,4,10"}), headers))
         for row in list(root):
             ident = row.get("ratingKey") or row.get("key")
