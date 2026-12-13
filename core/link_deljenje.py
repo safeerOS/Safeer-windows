@@ -32,6 +32,14 @@ from core import link_tls
 
 KAKOVOST_JPEG = 60
 NAJVEC_PX = 1280
+#: Najvecji odgovor oddaljenega huba, ki ga preberemo (enako kot HubPairing/OmejenoBranje na TV, najdba F3).
+MEJA_ODGOVORA = 1024 * 1024
+#: Najvecja datoteka pri prevzemu: dvakrat najvecja zakonita (4 GiB). Namen ni omejiti uporabnika, ampak ustaviti
+#: neskoncen tok iz pokvarjene ali zlonamerne naprave, preden napolni disk (lastnik 13. 12. 2026).
+NAJVEC_PREJEM = 8 * 1024 * 1024 * 1024
+#: Najmanjsa povprecna hitrost prevzema v drsecem oknu (lastnik 13. 12. 2026): tok, ki le kaplja, bi sicer obsel rok 30 s.
+NAJMANJSA_HITROST = 32 * 1024
+OKNO_HITROSTI_S = 120.0       # tudi obdobje milosti: pred prvim polnim oknom se hitrost ne preverja
 RAZMIK_S = 0.25          # ~4 okvirji/s: dovolj za pogled, prijazno do procesorja
 UTRIP_S = 4.0            # zadnji okvir ponovimo, da Hub ve, da še živimo
 KOS = 64 * 1024
@@ -152,7 +160,11 @@ def poslji_datoteko(ws_naslov: str, zeton: str, odtis: str, moj_id: str, cilj: s
             if prekinjeno is not None:
                 raise prekinjeno
             raise
-        telo = odgovor.read().decode("utf-8", "replace")
+        # Odgovor oddaljenega huba je nezaupan: meja 1 MiB (TV: OmejenoBranje.kt, najdba F3); vecji odgovor je napaka.
+        surovo = odgovor.read(MEJA_ODGOVORA + 1)
+        if len(surovo) > MEJA_ODGOVORA:
+            return False, {"sporocilo": "Odgovor huba je prevelik.", "koda": "posiljanje_ni_uspelo", "zasedenaOd": ""}
+        telo = surovo.decode("utf-8", "replace")
         try:
             j = json.loads(telo) if telo else {}
         except json.JSONDecodeError:
@@ -241,11 +253,28 @@ def _prevzemi(ws_naslov: str, odtis: str, pot_huba: str, ime: str, pricakovan_od
         if odgovor.status != 200:
             return None, f"Hub je odgovoril {odgovor.status}", int(odgovor.status)
         h = hashlib.sha256()
+        napoved = odgovor.getheader("Content-Length")
+        if napoved and napoved.isdigit() and int(napoved) > NAJVEC_PREJEM:
+            return None, "datoteka je prevelika", 0          # napovedana velikost preseze mejo: ne beremo nic
+        skupaj = 0
+        zacetek_ure = time.monotonic()
+        vzorci = [(zacetek_ure, 0)]               # najvec en vzorec na sekundo, starejse od okna se opuscajo
         with open(cilj, "wb") as f:
             while True:
                 kos = odgovor.read(KOS)
                 if not kos:
                     break
+                skupaj += len(kos)
+                zdaj = time.monotonic()
+                if zdaj - vzorci[-1][0] >= 1.0:
+                    vzorci.append((zdaj, skupaj))
+                while len(vzorci) > 1 and zdaj - vzorci[1][0] >= OKNO_HITROSTI_S:
+                    vzorci.pop(0)
+                if zdaj - zacetek_ure >= OKNO_HITROSTI_S and zdaj - vzorci[0][0] >= OKNO_HITROSTI_S * 0.9 \
+                        and (skupaj - vzorci[0][1]) / (zdaj - vzorci[0][0]) < NAJMANJSA_HITROST:
+                    raise RuntimeError("prenos prepocasen")
+                if skupaj > NAJVEC_PREJEM:        # brez napovedi ali napovedi so lagale: prekini
+                    raise RuntimeError("datoteka je prevelika")
                 f.write(kos)
                 h.update(kos)
         pricakovan = pricakovan_odtis or (odgovor.getheader("x-safeer-sha256") or "")
