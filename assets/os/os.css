@@ -889,6 +889,7 @@ div.vrstica { cursor: default; }
 .pogovor-vsebina { flex:1; overflow-y:auto; padding:20px; display:flex; flex-direction:column; gap:10px; }
 .mehurcek { align-self:flex-start; max-width:76%; padding:11px 14px; border-radius:15px 15px 15px 4px; background:rgba(255,255,255,.08); white-space:pre-wrap; }
 .mehurcek.ven { align-self:flex-end; border-radius:15px 15px 4px 15px; background:color-mix(in srgb, var(--zelena) 20%, transparent); }
+.mehurcek { -webkit-user-select:text; user-select:text; }
 .mehurcek time { display:block; color:var(--medlo); font-size:11px; margin-top:5px; text-align:right; }
 .sporocila-vnos { display:flex; gap:10px; padding:14px; border-top:1px solid var(--rob); }
 .sporocila-vnos textarea { flex:1; resize:none; border:1px solid var(--rob); border-radius:12px; background:rgba(0,0,0,.18); padding:10px; outline:0; }

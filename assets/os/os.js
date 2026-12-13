@@ -3819,13 +3819,20 @@
   function pokaziMeniSporocila(pogovor, s, x, y) {
     zapriMeniSporocila();
     var m = el("div", "meni-polja spor-meni"); m.id = "sporocilaMeni"; m.setAttribute("role", "menu");
-    var postavke = [["sporIzbrisiPriMeni", function () { izbrisiSporocilo(pogovor, s.id, false); }]];
+    // Kopiranje sporocila (kot Linux 1.0.108): takoj, brez potrditve; sporocilo lahko pride od drugje, zato samo besedilo.
+    var postavke = [];
+    if (s.besedilo) postavke.push(["sporKopiraj", function () {
+      klic("kopiraj", [s.besedilo]).then(function (ok) { obvesti(t(ok === false ? "sporNiKopirano" : "sporKopirano")); },
+        function () { obvesti(t("sporNiKopirano")); });
+    }, true]);
+    postavke.push(["sporIzbrisiPriMeni", function () { izbrisiSporocilo(pogovor, s.id, false); }]);
     if (s.smer === "ven" && SKUPNI_ID_POSLANEGA.test(s.id || "")) postavke.push(["sporIzbrisiNaVseh", function () { izbrisiSporocilo(pogovor, s.id, true); }]);
     postavke.push(["dejanjeIzbrisiPogovor", function () { izbrisiPogovor(pogovor); }]);
     postavke.forEach(function (p) {
       var g = el("button"); g.type = "button"; g.textContent = t(p[0]); g.setAttribute("role", "menuitem");
       g.addEventListener("click", function (e) {
         e.stopPropagation();
+        if (p[2]) { zapriMeniSporocila(); p[1](); return; }
         if (!g.classList.contains("potrdi")) {
           Array.prototype.forEach.call(m.querySelectorAll("button.potrdi"), function (b) { b.classList.remove("potrdi"); b.textContent = b._prej; });
           g._prej = g.textContent; g.textContent = t("sporIzbrisiPotrdi"); g.classList.add("potrdi");
