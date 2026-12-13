@@ -82,12 +82,16 @@ class TestWatchCountry(unittest.TestCase):
 
 class TestMediaWhereToWatch(unittest.TestCase):
     def setUp(self):
+        # Kljuca TMDB ni v kodi: preizkus dobi lazen kljuc iz okolja.
+        okolje = mock.patch.dict("os.environ", {"SAFEER_TMDB_API_KEY": "ab" * 16})
+        okolje.start()
+        self.addCleanup(okolje.stop)
         self.center = MediaCenter(_zacasna_mapa(self))
         self.center.resolve = lambda _item_id, **_k: {
             "id": "catalog:gladiator", "tmdb_id": 98, "vrsta": "film", "naslov": "Gladiator"
         }
         self.center._tmdb_cache.clear()
-        self.urlopen = mock.patch("core.os_media.urllib.request.urlopen", side_effect=self._fake_network)
+        self.urlopen = mock.patch("core.os_media.odpri_varno", side_effect=lambda url, **_k: self._fake_network(urllib.request.Request(url)))
         self.urlopen.start()
         self.addCleanup(self.urlopen.stop)
 
@@ -146,9 +150,9 @@ class TestMediaWhereToWatch(unittest.TestCase):
         self.assertEqual(result["kje_gledati"]["skupine"][0]["ponudniki"][0]["ime"], "HBO Max")
 
     def test_missing_provider_data_and_api_failure_do_not_break_details(self):
-        with mock.patch("core.os_media.urllib.request.urlopen", side_effect=lambda request, timeout=10:
+        with mock.patch("core.os_media.odpri_varno", side_effect=lambda url, **_k:
                         FakeResponse({"overview": "Still returned", "seasons": []})
-                        if urllib.parse.urlsplit(request.full_url).path == "/3/movie/98"
+                        if urllib.parse.urlsplit(url).path == "/3/movie/98"
                         else FakeResponse({"results": {}})):
             self.center._tmdb_cache.clear()
             self.center.watch_regions = lambda language="sl": {"regions": [
@@ -162,7 +166,7 @@ class TestMediaWhereToWatch(unittest.TestCase):
 
         self.center.watch_regions = lambda language="sl": {"regions": []}
         self.center._tmdb_cache.clear()
-        with mock.patch("core.os_media.urllib.request.urlopen", side_effect=OSError("offline")):
+        with mock.patch("core.os_media.odpri_varno", side_effect=OSError("offline")):
             self.center.resolve = lambda _item_id, **_k: {
                 "id": "catalog:gladiator", "tmdb_id": 98, "vrsta": "film", "naslov": "Gladiator"
             }

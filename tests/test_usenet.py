@@ -83,6 +83,33 @@ class Pravila(unittest.TestCase):
         self.assertEqual(U.zadetki("<html>ni rss", "https://ix.example"), [])
         self.assertEqual(U.zadetki("", "https://ix.example"), [])
 
+    def test_zadetki_utf16_zlonamerni(self):
+        # Odjemalec (debrid.py) telo dekodira kot UTF-8 z nadomescanjem: RSS v UTF-16 ima NUL med vsakim znakom,
+        # zato regex za <!DOCTYPE ga ne ujame. Vhod z NUL zavrnemo pred razclenitvijo - razclenjevalnik ga sploh
+        # ne vidi (mock: brez popravka bi bil ET.fromstring klican, z njim ni).
+        zlonamerni = ('<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE rss [<!ENTITY x SYSTEM "file:///etc/passwd">]>'
+                      '<rss><channel><item><title>&x;</title>'
+                      '<enclosure url="https://ix.example/a.nzb"/></item></channel></rss>')
+        for kodiranje in ("utf-16-le", "utf-16-be"):
+            besedilo = zlonamerni.encode(kodiranje).decode("utf-8", "replace")
+            self.assertIn("\x00", besedilo, kodiranje)
+            with mock.patch.object(U.ET, "fromstring", wraps=U.ET.fromstring) as m:
+                self.assertEqual(U.zadetki(besedilo, "https://ix.example"), [])
+                self.assertEqual(m.call_count, 0, kodiranje)
+
+    def test_zadetki_gnezdene_entitete_milijarda_smehov(self):
+        # Vsaka entiteta se razsiri v 10 naslednjih: brez regex zascite bi ET razsiril &a; v 1000 kopij.
+        smeh = ('<?xml version="1.0"?><!DOCTYPE rss [<!ENTITY c "xxxxxxxxxx">'
+                '<!ENTITY b "&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;">'
+                '<!ENTITY a "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">]>'
+                '<rss><channel><item><title>&a;</title>'
+                '<enclosure url="https://ix.example/a.nzb"/></item></channel></rss>')
+        self.assertEqual(U.zadetki(smeh, "https://ix.example"), [])
+
+    def test_zadetki_prevelik_in_doctype_velike_crke(self):
+        self.assertEqual(U.zadetki("<rss>" + " " * (U.NAJVEC_ODGOVORA_BAJTOV + 1) + "</rss>", "https://ix.example"), [])
+        self.assertEqual(U.zadetki('<!DoCtYpE rss [<!EnTiTy x "y">]><rss/>', "https://ix.example"), [])
+
     def test_http_samo_isti_gostitelj_v_domacem_omrezju(self):
         rss = '<rss><channel><item><title>A</title><enclosure url="http://192.168.0.5:5076/getnzb/1"/></item></channel></rss>'
         self.assertEqual(len(U.zadetki(rss, "http://192.168.0.5:5076")), 1)
@@ -158,7 +185,7 @@ class Shramba(unittest.TestCase):
         with mock.patch.object(debrid, "usenet_nzb", return_value=(b"<nzb/>", "")) as nzb, \
                 mock.patch.object(debrid, "torbox_usenet", return_value=debrid.Izid(url="https://cdn.example/f", ponudnik=P.TORBOX)) as tb:
             izid = d.usenet_tok(tokovi[0]["url"], "Film.1080p")
-        nzb.assert_called_once_with(z[0].povezava)
+        nzb.assert_called_once_with(z[0].povezava, indeksator="https://ix.example")
         self.assertEqual(tb.call_args[0][0], "t" * 32)
         self.assertEqual(izid.url, "https://cdn.example/f")
         # NZB od indeksatorja in povezava TorBoxa potrdita oba kljuca (stanje sledi uporabi).
