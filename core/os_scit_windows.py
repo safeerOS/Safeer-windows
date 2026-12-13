@@ -44,14 +44,17 @@ if ($vrstica -match '^(SET|RESET) ([0-9]{1,6})$') {
     $vmesnik = Get-NetAdapter -Physical | Where-Object { $_.ifIndex -eq $indeks }
     if ($vmesnik) {
         if ($ukaz -eq 'SET') {
-            Set-DnsClientServerAddress -InterfaceIndex $indeks -ServerAddresses '127.0.0.1'
+            Set-DnsClientServerAddress -InterfaceIndex $indeks -ServerAddresses @@SET@@
         } else {
             Set-DnsClientServerAddress -InterfaceIndex $indeks -ResetServerAddresses
         }
         Clear-DnsClientCache
     }
 }
-"""
+""".replace("@@SET@@", ",".join("'%s'" % a for a in ("127.0.0.1",) + ("1.1.1.1", "9.9.9.9")))
+# Nas naslov je prvi, javna rezerva za njim (kot Linux os_scit.usmeri: rezerva je nujna): ce Safeer OS nenadoma ugasne ali se
+# sesuje, DNS dela naprej in Windows ne kaze »No Internet access« (lastnik 13. 12. 2026, po pregledu svetovalca). Naslovi so
+# fiksni v skripti: zahteva ne more nastaviti poljubnega naslova.
 
 
 def _ps(ukaz: str, cas: float = 15.0) -> Tuple[int, str]:
@@ -261,8 +264,10 @@ def usmeri(vmesnik: str, vrata: int, rezerva: Optional[List[str]] = None) -> str
     """DNS vmesnika na nas. '' = uspelo; 'pravilo' = naloge ni ali ni stekla. Prvotni DNS shranimo, da vemo, kam posredujemo."""
     if not veljaven_indeks(vmesnik):
         return "pravilo"
-    prvotni = [s for s in _streznik_vmesnika(vmesnik) if s != NASLOV]
-    if prvotni:
+    trenutni = _streznik_vmesnika(vmesnik)
+    prvotni = [s for s in trenutni if s != NASLOV]
+    # Ce smo ze nastavljeni (nas naslov na seznamu), so ostali naslovi nasa rezerva, ne prvotni DNS: ne prepisemo shrambe.
+    if prvotni and NASLOV not in trenutni:
         stanje = _preberi_stanje()
         stanje[vmesnik] = prvotni
         _zapisi_stanje(stanje)
