@@ -20,6 +20,8 @@ from typing import List, Optional
 
 from core import os_datoteke
 
+from .sistemski import EXPLORER, POWERSHELL, RUNDLL32, WHOAMI   # absolutne poti (Grok G5, Suricode 14. 12.)
+
 _WIN = sys.platform == "win32"
 FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM = 0x2, 0x4
 
@@ -63,7 +65,7 @@ def pokazi_v_mapi(pot: str) -> bool:
     if not os.path.exists(pot):
         return False
     try:
-        subprocess.Popen(["explorer.exe", "/select," + pot], close_fds=True)
+        subprocess.Popen([EXPLORER, "/select," + pot], close_fds=True)
         return True
     except OSError:
         return False
@@ -75,7 +77,7 @@ def odpri_z(pot: str) -> bool:
     if not os.path.isfile(pot):
         return False
     try:
-        subprocess.Popen(["rundll32.exe", "shell32.dll,OpenAs_RunDLL", pot], close_fds=True)
+        subprocess.Popen([RUNDLL32, "shell32.dll,OpenAs_RunDLL", pot], close_fds=True)
         return True
     except OSError:
         return False
@@ -114,7 +116,7 @@ def _sid_uporabnika() -> str:
     except Exception:  # noqa: BLE001
         pass
     try:
-        r = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, timeout=5,
+        r = subprocess.run([WHOAMI, "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, timeout=5,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return r.stdout.strip().split(",")[-1].strip('"')
     except (OSError, subprocess.SubprocessError):
@@ -298,7 +300,7 @@ def izvrzi(pot: str) -> dict:
     crka = cilj["pot"][:2]
     skripta = ("(New-Object -ComObject Shell.Application).Namespace(17).ParseName('%s').InvokeVerb('Eject')" % crka)
     try:
-        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", skripta], capture_output=True,
+        subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", skripta], capture_output=True,
                        timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError) as e:
         return {"ok": False, "napaka": str(e)}

@@ -14,6 +14,7 @@ import threading
 import time
 from typing import List, Optional
 from . import zapis_atomski
+from .sistemski import CMD, EXPLORER, NETSH, NETSTAT, POWERSHELL, RUNDLL32, SHUTDOWN, WHOAMI  # noqa: F401 (izvoz)
 
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "SafeerOS")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "os.json")
@@ -73,16 +74,6 @@ def shrani_shrambo(podatki: dict) -> bool:
 ZNANE_MAPE_REGISTER = (("DESKTOP", "Desktop"), ("DOCUMENTS", "Personal"),
                        ("DOWNLOAD", "{374DE290-123F-4565-9164-39C4925E467B}"), ("PICTURES", "My Pictures"),
                        ("MUSIC", "My Music"), ("VIDEOS", "My Video"))
-
-
-def _sistemski(*deli: str) -> str:
-    """Program Windows z absolutno potjo. Pregled Grok 59 G5: CreateProcess z golim imenom (»explorer.exe«) najprej
-    isce v mapi programa in v trenutni mapi - tja podtaknjen explorer.exe ali powershell.exe bi tekel namesto pravega."""
-    return os.path.join(os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows", *deli)
-
-
-EXPLORER = _sistemski("explorer.exe")
-POWERSHELL = _sistemski("System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 
 
 def _v_path(ukaz: str) -> str:
@@ -829,15 +820,15 @@ def napajanje(dejanje: str) -> bool:
     try:
         if sys.platform == "win32":
             if dejanje in ("izklop", "shutdown"):
-                subprocess.Popen(["shutdown.exe", "/s", "/t", "0"])
+                subprocess.Popen([SHUTDOWN, "/s", "/t", "0"])
             elif dejanje in ("ponovni-zagon", "ponovni_zagon", "restart", "reboot"):
-                subprocess.Popen(["shutdown.exe", "/r", "/t", "0"])
+                subprocess.Popen([SHUTDOWN, "/r", "/t", "0"])
             elif dejanje in ("zakleni", "zaklep", "lock"):
-                subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"])
+                subprocess.Popen([RUNDLL32, "user32.dll,LockWorkStation"])
             elif dejanje in ("spanje", "sleep"):
-                subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0", "1", "0"])
+                subprocess.Popen([RUNDLL32, "powrprof.dll,SetSuspendState", "0", "1", "0"])
             elif dejanje in ("odjava", "logoff", "signout"):
-                subprocess.Popen(["shutdown.exe", "/l"])
+                subprocess.Popen([SHUTDOWN, "/l"])
             else:
                 return False
             return True
@@ -886,7 +877,7 @@ def pridobi_stanje_omrezja() -> dict:
 
     if sys.platform == "win32":
         try:
-            out = subprocess.check_output(["netsh", "wlan", "show", "interfaces"],
+            out = subprocess.check_output([NETSH, "wlan", "show", "interfaces"],
                                           text=True, errors="replace", timeout=1.5,
                                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))   # brez okna konzole
             for line in out.splitlines():
@@ -1241,5 +1232,5 @@ def odpri_drm_storitev(url: str) -> dict:
 def zazeni_skripto_v_ozadju(skripta: str) -> None:
     """Posodobitev: .cmd skripta tece loceno od tega procesa (pocaka, da se Safeer OS zapre, in zazene nov zaganjalnik)."""
     import subprocess
-    subprocess.Popen(["cmd", "/c", skripta], creationflags=0x08000000 | 0x00000200, close_fds=True)   # CREATE_NO_WINDOW | NEW_PROCESS_GROUP
+    subprocess.Popen([CMD, "/c", skripta], creationflags=0x08000000 | 0x00000200, close_fds=True)   # CREATE_NO_WINDOW | NEW_PROCESS_GROUP
 

@@ -133,9 +133,10 @@ class TestOsWindows(unittest.TestCase):
 
     def test_napajalni_ukazi_iz_vmesnika_so_preslikani_na_windows(self):
         primeri = {
-            "zakleni": ["rundll32.exe", "user32.dll,LockWorkStation"],
-            "ponovni-zagon": ["shutdown.exe", "/r", "/t", "0"],
-            "odjava": ["shutdown.exe", "/l"],
+            # Absolutne poti iz %SystemRoot% (Suricode 14. 12. 2026), ne goli imeni.
+            "zakleni": [os_backend_win.RUNDLL32, "user32.dll,LockWorkStation"],
+            "ponovni-zagon": [os_backend_win.SHUTDOWN, "/r", "/t", "0"],
+            "odjava": [os_backend_win.SHUTDOWN, "/l"],
         }
         with mock.patch.object(os_backend_win.sys, "platform", "win32"), \
              mock.patch.object(os_backend_win.subprocess, "Popen") as popen:

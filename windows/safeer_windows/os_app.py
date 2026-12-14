@@ -374,7 +374,7 @@ def _poslusalec_vrat(vrata: int) -> int:
         return 0
     try:
         import subprocess
-        r = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=6,
+        r = subprocess.run([os_backend_win.NETSTAT, "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=6,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:  # noqa: BLE001
         return 0

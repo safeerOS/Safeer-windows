@@ -2741,7 +2741,15 @@ def _obvestilo_windows(naslov: str, besedilo: str) -> bool:
         "[Windows.UI.Notifications.ToastNotification]::new($x))"
     )
     try:
-        subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", skripta],
+        # Absolutna pot: CreateProcess z golim imenom najprej isce v mapi programa in v trenutni mapi (Suricode 14. 12. 2026).
+        import ntpath
+        # Samo »X:\...« (ne »C:«, »\Windows«, UNC) - kot safeer_windows/sistemski.py (core ne uvaza iz windows/).
+        koren = next((k for k in (os.environ.get("SystemRoot"), os.environ.get("windir"))
+                      if k and len(ntpath.splitdrive(k)[0]) == 2 and k[0].isascii() and k[0].isalpha()
+                      and k[2:3] in ("\\", "/")),
+                     r"C:\Windows")
+        powershell = ntpath.join(koren, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        subprocess.Popen([powershell, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", skripta],
                          env=dict(os.environ, SAFEER_TOAST=xml), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return True

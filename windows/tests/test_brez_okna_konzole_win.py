@@ -20,13 +20,21 @@ def klici_brez_zastavice(pot: Path, samo_konzolni: bool) -> list:
             continue
         prvi = v.args[0] if v.args else None
         besedilo = ast.unparse(prvi) if prvi is not None else ""
-        if samo_konzolni and not any(k in besedilo for k in KONZOLNI):
+        # .lower(): konstante z absolutno potjo (NETSH, POWERSHELL - Suricode 14. 12. 2026) morajo ostati zajete.
+        if samo_konzolni and not any(k in besedilo.lower() for k in KONZOLNI):
             continue
         slabi.append(f"{pot.name}:{v.lineno}: {besedilo[:60]}")
     return slabi
 
 
 class BrezOknaKonzole(unittest.TestCase):
+    def test_iskalnik_zajame_konstante(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as f:
+            f.write("import subprocess\nsubprocess.run([NETSH, 'x'])\nsubprocess.Popen([POWERSHELL])\n")
+        self.assertEqual(len(klici_brez_zastavice(Path(f.name), samo_konzolni=True)), 2)
+        Path(f.name).unlink()
+
     def test_scit_vsi_podprocesi_brez_okna(self):
         # Straza Scita tece vsakih 20 s: VSAK klic (tudi _zazeni in ukaz v spremenljivki cmd) mora biti brez okna.
         self.assertEqual(klici_brez_zastavice(KOREN / "core" / "os_scit.py", samo_konzolni=False), [])
