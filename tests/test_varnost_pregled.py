@@ -33,8 +33,10 @@ class UmikIzKrogaTests(unittest.TestCase):
 
     def test_ponoven_vpis_po_umiku(self):
         self.k.zdruzi({"umiki": {"tv-1": {"umaknjeno": 200.0, "umaknil": "pc"}}})
-        self.k.zdruzi({"clani": {"tv-1": {"kljuc": KLJUC, "ime": "TV", "platforma": "android",
-                                          "dodano": 300.0, "dodal": "pc"}}})
+        # Pregled TV 10. 11. 2026: prejet nepodpisan vnos umika ne izbrise (tests/test_link_varnost_krog.py) - vrne jo
+        # ponovna seznanitev na tej napravi (Krog.dodaj, hub po preverjenem zetonu).
+        with mock.patch.object(link_krog, "javni_kljuc_b64", side_effect=RuntimeError):
+            self.k.dodaj("tv-1", KLJUC, "TV", "android", "pc", dodano=300.0)
         self.assertFalse(self.k.je_umaknjen("tv-1"))
 
     def test_id_iz_kljuca_umaknjenega_clana(self):
@@ -63,6 +65,16 @@ class ZetoniTests(unittest.TestCase):
         self.umaknjene.add("tv-1")
         self.assertFalse(self.s.zeton_velja(a, zdaj=11.0))
         self.assertTrue(self.s.zeton_velja(b, zdaj=11.0))
+
+    def test_zetoni_brez_skupne_meje_samo_na_napravo(self):
+        """Lastnik, 18. 10. 2026: prej 64 zetonov skupaj - v vecjem krogu je naprava izgubila zeton zaradi drugih.
+        Zdaj ostanejo zetoni vseh naprav; meja velja samo na napravo (izpade njen najdlje nerabljen)."""
+        zetoni = [self.s.zeton_za("naprava-%d" % i, zdaj=10.0) for i in range(200)]
+        self.assertTrue(all(self.s.zeton_velja(z, zdaj=11.0) for z in zetoni))
+        svoji = [self.s.zeton_za("ista", zdaj=10.0 + i * link_datoteke.ZETON_VELJA_S) for i in range(12)]
+        zivi = [z for z in svoji if z in self.s._zetoni]
+        self.assertLessEqual(len(zivi), link_datoteke.NAJVEC_ZETONOV_NA_NAPRAVO)
+        self.assertIn(svoji[-1], self.s._zetoni)
 
     def test_privzeto_preverja_krog(self):
         s = link_datoteke.StreznikDatotek(link_datoteke.DeljeneMape([]), tls_mapa=tempfile.mkdtemp())

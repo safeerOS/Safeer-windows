@@ -45,7 +45,7 @@ UKAZI = ("delete", "rename", "move", "rotate")
 VELIKOST_KOSA = 256 * 1024
 #: Zeton za prenos velja 12 ur od zadnje rabe; nato mora naprava znova po seznam.
 ZETON_VELJA_S = 12 * 3600.0
-NAJVEC_ZETONOV = 64
+NAJVEC_ZETONOV_NA_NAPRAVO = 8
 #: Zgornja meja zivljenja zetona, tudi ce ga naprava ves cas rabi.
 NAJDLJE_S = 7 * 24 * 3600.0
 
@@ -1187,8 +1187,11 @@ class StreznikDatotek:
                     return z
             z = secrets.token_urlsafe(24)
             self._zetoni[z] = (id_naprave, zdaj, zdaj)
-            while len(self._zetoni) > NAJVEC_ZETONOV:
-                self._zetoni.pop(min(self._zetoni, key=lambda k: self._zetoni[k][2]), None)
+            njeni = [k for k, v in self._zetoni.items() if v[0] == id_naprave]
+            while len(njeni) > NAJVEC_ZETONOV_NA_NAPRAVO:
+                star = min(njeni, key=lambda k: self._zetoni[k][2])
+                njeni.remove(star)
+                self._zetoni.pop(star, None)
             return z
 
     def zeton_velja(self, zeton: Optional[str], zdaj: Optional[float] = None) -> bool:
