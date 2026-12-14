@@ -9,12 +9,13 @@ TOKOVI = sorted(p for vzorec in ("*.yml", "*.yaml") for mapa in (".github/workfl
                 for p in (KOREN / mapa).rglob(vzorec))
 ZAHTEVE = KOREN / "windows" / "requirements.txt"
 #: Izraz z nezaupanim kontekstom (oznaka, veja, vnos workflow_dispatch) v besedilu skripte - tudi brez presledkov.
-NEVAREN = re.compile(r"\$\{\{[^}]*\b(?:github|inputs)\.")
+NEVAREN = re.compile(r"\$\{\{(?:(?!\}\}).)*\b(?:github|inputs)\.", re.IGNORECASE | re.DOTALL)
 USES = re.compile(r"^\s*(?:-\s+)?uses:\s*['\"]?([^'\"\s#]+)", re.MULTILINE)
 
 
 def bloki_run(besedilo: str):
     """(vrstica, vsebina) vsakega koraka run: - enovrsticnega ali bloka (|, >, |+, >-, |2 ... tudi s komentarjem).
+    shortcut: veckvrsticni navadni skalar brez | ali > (run: + zamaknjena vrstica) ni zajet; v nasih tokovih ga ni.
     Zamik bloka je zamik kljuca run (pri »- run: |« za »- «), ne zacetka vrstice."""
     vrstice = besedilo.splitlines()
     for i, v in enumerate(vrstice):
@@ -60,10 +61,11 @@ def test_brez_predpomnilnika_v_gradnji_paketov():
     # Brez komentarjev: pojasnilo v komentarju ne sme sprozit ali skriti preverbe.
     besedilo = "\n".join(v.split("#", 1)[0] for v in
                          (KOREN / ".github" / "workflows" / "windows-package.yml").read_text("utf-8").splitlines())
-    assert not re.search(r"^\s*cache:\s*['\"]?(pip|true)", besedilo, re.MULTILINE)
+    vrednosti = [v.strip().strip("'\"").lower() for v in re.findall(r"^\s*cache:\s*(.*)$", besedilo, re.MULTILINE)]
+    assert all(v == "false" for v in vrednosti), vrednosti
     assert "cache-dependency-path" not in besedilo and "actions/cache" not in besedilo
     # setup-go ima predpomnilnik privzeto vklopljen: vsak korak setup-go mora imeti cache: false.
-    koraki = list(re.finditer(r"uses:\s*actions/setup-go@\S+[^\n]*\n((?:\s{8,}.*\n)*)", besedilo))
+    koraki = list(re.finditer(r"uses:\s*['\"]?actions/setup-go@[^\n]*\n((?:[ \t]*\n|\s{8,}.*\n)*)", besedilo + "\n"))
     assert koraki
     for m in koraki:
         assert re.search(r"^\s*cache:\s*false\s*$", m.group(1), re.MULTILINE), m.group(0)
@@ -83,3 +85,11 @@ def test_vse_odvisnosti_pripete():
 def test_cryptography_brez_znanih_ranljivosti():
     razlicica = next(v.split("==")[1] for v in _zahteve() if v.lower().startswith("cryptography=="))
     assert tuple(int(x) for x in razlicica.split(".")[:2]) >= (50, 0)
+
+
+def test_pip_install_v_tokovih_pripet():
+    # Namestitve mimo requirements.txt (npr. Pillow za posnetke v preverbi izdaje) so tudi pripete.
+    slabe = [f"{p.name}:{v}" for p in TOKOVI for v, b in bloki_run(p.read_text("utf-8"))
+             for paket in re.findall(r"pip install\s+(?:-[-\w]+\s+)*['\"]?([A-Za-z][^\s'\"]*)", b)
+             if not paket.startswith("-") and "==" not in paket and "requirements" not in paket]
+    assert slabe == []
