@@ -6,7 +6,7 @@ Najprej najnovejše izdaje. Celotne opombe vseh različic so v [docs/releases/](
 
 ## Safeer OS for Windows
 
-- **1.0.54** (2026-12-14) — Namizje Safeer OS za Windows, Safeer DRM, Usenet, Sporočila, varnostni popravki. Vsebuje 1.0.52 in 1.0.53. · [notes](docs/releases/RELEASE_NOTES_1.0.54.md) · [release](https://github.com/safeerOS/Safeer-windows/releases/tag/safeer-os-windows-v1.0.54)
+- **1.0.54** (2026-12-14) — Namizje Safeer OS za Windows, zaščita računa IPTV, Safeer DRM, Usenet, Sporočila, varnostni popravki. Vsebuje 1.0.52 in 1.0.53. · [notes](docs/releases/RELEASE_NOTES_1.0.54.md) · [release](https://github.com/safeerOS/Safeer-windows/releases/tag/safeer-os-windows-v1.0.54)
 - **1.0.52** (2026-10-26) — Safeer Player kot svoj namestitveni program, zaščita računa IPTV, skupna koda Linux 1.0.133. Ni bila objavljena. · [notes](docs/releases/RELEASE_NOTES_1.0.52.md)
 - **1.0.51** (2026-10-09) — Zaslon računalnika z zvokom. · [notes](docs/releases/RELEASE_NOTES_1.0.51.md) · [release](https://github.com/safeerOS/Safeer-windows/releases/tag/safeer-os-windows-v1.0.51)
 - **1.0.50** (2026-10-09) — Firefox ostane za Ščitom. · [notes](docs/releases/RELEASE_NOTES_1.0.50.md) · [release](https://github.com/safeerOS/Safeer-windows/releases/tag/safeer-os-windows-v1.0.50)
