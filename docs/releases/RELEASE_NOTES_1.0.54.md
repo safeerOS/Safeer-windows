@@ -6,7 +6,7 @@ Prva objavljena izdaja po 1.0.51. Različici 1.0.52 in 1.0.53 sta ostali samo pr
 
 ## Novo
 - Namizje: vsi programi (tudi paketne aplikacije, npr. iz Microsoft Store), nedavne datoteke, diski s prostim prostorom in O tem računalniku; vsa besedila v šestih jezikih.
-- Safeer Player odpre samo Medijski center v svojem oknu; bližnjici Safeer Player in Sporočila v meniju Start.
+- Safeer Player odpre samo Medijski center v svojem oknu, Sporočila pa imajo svoje okno.
 - Zaščita računa IPTV: seznami z računom se v ozadju ne odpirajo, naenkrat je le ena prijava na račun, vir z geslom nikoli ne velja za »brez računa«.
 - Zaščiten video v Spletu s Safeer DRM, ki se prenese ob prvem zagonu.
 - Usenet prek TorBoxa in z lastnim pogonom, serije ter debrid (TorBox, Real-Debrid, AllDebrid).
