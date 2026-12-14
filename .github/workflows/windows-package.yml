@@ -47,11 +47,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Commit Safeer-linux iz skupna-koda.json
         id: vir
         run: echo "ref=$(python3 -c 'import json;print(json.load(open("skupna-koda.json"))["ref"])')" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: safeerOS/Safeer-linux
           ref: ${{ steps.vir.outputs.ref }}
@@ -73,13 +73,13 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           # Pripeta razlicica: python312.dll in moduli standardne knjiznice so v pe_izjeme.json pripeti s SHA-256.
           python-version: '3.12.10'
-          cache: pip
-          cache-dependency-path: windows/requirements.txt
+          # Brez predpomnilnika pip (Suricode 14. 12. 2026, cache poisoning): isti posel gradi pakete izdaje ob oznaki,
+          # predpomnilnik pa lahko napolni tek katerekoli veje.
       - name: Version
         id: version
         run: |
@@ -183,7 +183,7 @@ jobs:
           [IO.File]::WriteAllText((Resolve-Path $vsote), (($vrstice -join "`n") + "`n"))
           Get-Content $vsote
       - name: Upload Windows packages
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: safeer-browser-windows-${{ steps.version.outputs.version }}
           path: |
@@ -193,20 +193,20 @@ jobs:
           if-no-files-found: error
       # Svoj artefakt za gumb Safeer Player na safeer.si; v izdajo gre tudi prek build/windows/out/*.exe zgoraj.
       - name: Upload Safeer Player installer
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: safeer-player-windows-${{ steps.version.outputs.version }}
           path: build/windows/out/SafeerPlayer-*-windows-x64-setup.exe
           if-no-files-found: error
       - name: Upload standalone player (test build, not attached to releases)
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: safeer-predvajalnik-windows-${{ steps.version.outputs.version }}
           path: build/predvajalnik/dist/SafeerPredvajalnik
           if-no-files-found: error
       - name: Upload test reports
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: safeer-browser-windows-test-reports
           path: |
@@ -223,8 +223,8 @@ jobs:
         shell: pwsh
         working-directory: windows/launcher_go
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: windows/launcher_go/go.mod
           cache: false
@@ -242,11 +242,14 @@ jobs:
       group: release-${{ github.ref_name }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Check tag matches windows/VERSION
+        # Ime oznake gre skozi okolje, ne v besedilo skripte (Suricode 14. 12. 2026: vbrizganje prek ${{ }}).
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          test "windows-v$(tr -d '[:space:]' < windows/VERSION)" = "${{ github.ref_name }}"
-      - uses: actions/download-artifact@v8
+          test "windows-v$(tr -d '[:space:]' < windows/VERSION)" = "$TAG"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: safeer-browser-windows-${{ needs.windows.outputs.version }}
           path: release
